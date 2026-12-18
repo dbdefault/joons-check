@@ -1,0 +1,438 @@
+use std::fs;
+use std::path::Path;
+#[cfg(unix)]
+use std::time::Duration;
+
+use assert_cmd::Command;
+use joons_check::config::Config;
+#[cfg(unix)]
+use joons_check::config::HostConfig;
+use joons_check::error::HostErrorCode;
+use joons_check::schema::{HostReport, HostState, ListOutput, Scope, StatusOutput};
+#[cfg(unix)]
+use joons_check::ssh::{RunnerOptions, collect_fleet_snapshot, collect_host_snapshot};
+use tempfile::TempDir;
+
+fn bin_cmd() -> Command {
+    Command::new(assert_cmd::cargo::cargo_bin!("joons-check"))
+}
+
+#[test]
+fn cli_local_json_satisfies_contract_invariants() {
+    let assert = bin_cmd().args(["local", "--json"]).assert().success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let output: StatusOutput = serde_json::from_str(&stdout).expect("valid StatusOutput JSON");
+
+    assert_eq!(output.schema_version, 1);
+    assert_eq!(output.scope, Scope::Local);
+    assert_eq!(output.results.len(), 1);
+
+    let row = &output.results[0];
+    assert_eq!(row.id, "local");
+    assert!(matches!(row.state, HostState::Ok | HostState::Partial));
+    assert!(
+        row.validate().is_ok(),
+        "validation failed: {:?}",
+        row.validate()
+    );
+}
+
+#[test]
+fn cli_list_preserves_order_and_matches_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("hosts.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[[hosts]]
+id = "office"
+ssh_alias = "office-readonly"
+
+[[hosts]]
+id = "lab"
+ssh_alias = "lab-readonly"
+
+[[hosts]]
+id = "desk"
+ssh_alias = "desk-readonly"
+"#,
+    )
+    .unwrap();
+
+    let assert = bin_cmd()
+        .args(["--config", cfg_path.to_str().unwrap(), "list", "--json"])
+        .assert()
+        .success();
+
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let parsed: ListOutput = serde_json::from_str(&stdout).unwrap();
+    insta::assert_json_snapshot!(parsed, @r#"
+    {
+      "schema_version": 1,
+      "hosts": [
+        "office",
+        "lab",
+        "desk"
+      ]
+    }
+    "#);
+}
+
+#[test]
+fn cli_host_rejects_reserved_invalid_and_unknown_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("hosts.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[[hosts]]
+id = "office"
+ssh_alias = "office-readonly"
+"#,
+    )
+    .unwrap();
+
+    for bad in ["local", "unknown_host", "-o", "user@example", "127.0.0.1"] {
+        bin_cmd()
+            .args([
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "host",
+                bad,
+                "--json",
+            ])
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn config_rejects_unknown_keys_duplicates_and_bad_aliases() {
+    assert!(Config::from_toml_str("extra = 1\n").is_err());
+    assert!(
+        Config::from_toml_str(
+            r#"
+[[hosts]]
+id = "local"
+ssh_alias = "box"
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        Config::from_toml_str(
+            r#"
+[[hosts]]
+id = "office"
+ssh_alias = "-oProxyCommand=bad"
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        Config::from_toml_str(
+            r#"
+[[hosts]]
+id = "office"
+ssh_alias = "a"
+
+[[hosts]]
+id = "office"
+ssh_alias = "b"
+"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn fixed_fixtures_deserialize_and_validate() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let list_raw = fs::read_to_string(root.join("fixtures/list.json")).unwrap();
+    let list: ListOutput = serde_json::from_str(&list_raw).unwrap();
+    assert_eq!(list.schema_version, 1);
+
+    for name in ["local.json", "host.json", "fleet.json"] {
+        let raw = fs::read_to_string(root.join("fixtures").join(name)).unwrap();
+        let snap: StatusOutput = serde_json::from_str(&raw).unwrap();
+        assert_eq!(snap.schema_version, 1);
+        for row in &snap.results {
+            row.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn error_and_timeout_reports_match_inline_snapshots() {
+    let timeout = HostReport::timeout("lab", 2500);
+    assert!(timeout.validate().is_ok());
+    insta::assert_json_snapshot!(timeout, @r#"
+    {
+      "id": "lab",
+      "elapsed_ms": 2500,
+      "state": "timeout",
+      "platform": null,
+      "revision": null,
+      "build_commit": null,
+      "observed_at": null,
+      "cpu_usage_percent": null,
+      "cpu_sample_ms": null,
+      "memory_total_bytes": null,
+      "memory_available_bytes": null,
+      "uptime_seconds": null,
+      "disks": null,
+      "error_code": "DEADLINE_EXCEEDED"
+    }
+    "#);
+
+    let err = HostReport::error("remote", 120, HostErrorCode::TransportFailed);
+    assert!(err.validate().is_ok());
+    insta::assert_json_snapshot!(err, @r#"
+    {
+      "id": "remote",
+      "elapsed_ms": 120,
+      "state": "error",
+      "platform": null,
+      "revision": null,
+      "build_commit": null,
+      "observed_at": null,
+      "cpu_usage_percent": null,
+      "cpu_sample_ms": null,
+      "memory_total_bytes": null,
+      "memory_available_bytes": null,
+      "uptime_seconds": null,
+      "disks": null,
+      "error_code": "TRANSPORT_FAILED"
+    }
+    "#);
+}
+
+#[cfg(unix)]
+fn create_mock_ssh(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = dir.join("mock_ssh.sh");
+    let body = r#"#!/usr/bin/env sh
+alias="$1"
+case "$alias" in
+  ok_alias)
+    cat <<'EOF'
+{"schema_version":1,"scope":"local","elapsed_ms":10,"results":[{"id":"local","elapsed_ms":10,"state":"ok","platform":"linux","revision":"261218","build_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_at":"2026-12-18T09:00:00Z","cpu_usage_percent":12.5,"cpu_sample_ms":205,"memory_total_bytes":8589934592,"memory_available_bytes":4294967296,"uptime_seconds":1023,"disks":[{"id":"vol1","total_bytes":200000000000,"available_bytes":25000000000}],"error_code":null}]}
+EOF
+    exit 0
+    ;;
+  partial_alias)
+    cat <<'EOF'
+{"schema_version":1,"scope":"local","elapsed_ms":10,"results":[{"id":"local","elapsed_ms":10,"state":"partial","platform":"windows","revision":"261218","build_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_at":"2026-12-18T09:00:00Z","cpu_usage_percent":null,"cpu_sample_ms":null,"memory_total_bytes":8589934592,"memory_available_bytes":4294967296,"uptime_seconds":1023,"disks":[],"error_code":"METRIC_UNAVAILABLE"}]}
+EOF
+    exit 0
+    ;;
+  timeout_alias)
+    sleep 3
+    exit 0
+    ;;
+  bad_json_alias)
+    printf 'not json at all'
+    exit 0
+    ;;
+  schema_v2_alias)
+    printf '{"schema_version":2,"scope":"local","elapsed_ms":1,"results":[]}'
+    exit 0
+    ;;
+  oversize_alias)
+    python3 -c 'print("x" * 70000)'
+    exit 0
+    ;;
+  hostkey_alias)
+    echo "Host key verification failed." >&2
+    exit 255
+    ;;
+  denied_alias)
+    echo "Permission denied (publickey)." >&2
+    exit 255
+    ;;
+  missing_alias)
+    echo "bash: joons-check: command not found" >&2
+    exit 127
+    ;;
+  transport_alias)
+    echo "ssh: connect to host example port 22: Connection refused" >&2
+    exit 255
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+    fs::write(&script, body).unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fleet_handles_ok_partial_timeout_and_all_error_modes_in_order() {
+    let tmp = TempDir::new().unwrap();
+    let mock = create_mock_ssh(tmp.path());
+
+    let opts = RunnerOptions {
+        ssh_program: mock.into_os_string(),
+        use_openssh_flags: false,
+        max_concurrency: 6,
+        host_timeout: Duration::from_millis(400),
+        fleet_budget: Duration::from_millis(1200),
+        max_response_bytes: 65_536,
+    };
+
+    let hosts = vec![
+        HostConfig {
+            id: "office".into(),
+            ssh_alias: "ok_alias".into(),
+        },
+        HostConfig {
+            id: "desk".into(),
+            ssh_alias: "partial_alias".into(),
+        },
+        HostConfig {
+            id: "lab".into(),
+            ssh_alias: "timeout_alias".into(),
+        },
+        HostConfig {
+            id: "badjson".into(),
+            ssh_alias: "bad_json_alias".into(),
+        },
+        HostConfig {
+            id: "v2node".into(),
+            ssh_alias: "schema_v2_alias".into(),
+        },
+        HostConfig {
+            id: "big".into(),
+            ssh_alias: "oversize_alias".into(),
+        },
+    ];
+
+    let snap = collect_fleet_snapshot(&hosts, &opts).await;
+    assert_eq!(snap.schema_version, 1);
+    assert_eq!(snap.scope, Scope::Fleet);
+    let ids: Vec<_> = snap.results.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["office", "desk", "lab", "badjson", "v2node", "big"]
+    );
+
+    for row in &snap.results {
+        row.validate()
+            .unwrap_or_else(|e| panic!("invalid row {}: {e}", row.id));
+    }
+
+    assert_eq!(snap.results[0].state, HostState::Ok);
+    assert_eq!(snap.results[1].state, HostState::Partial);
+    assert_eq!(
+        snap.results[1].error_code,
+        Some(HostErrorCode::MetricUnavailable)
+    );
+    assert_eq!(snap.results[2].state, HostState::Timeout);
+    assert_eq!(
+        snap.results[2].error_code,
+        Some(HostErrorCode::DeadlineExceeded)
+    );
+    assert_eq!(
+        snap.results[3].error_code,
+        Some(HostErrorCode::InvalidResponse)
+    );
+    assert_eq!(
+        snap.results[4].error_code,
+        Some(HostErrorCode::IncompatibleSchema)
+    );
+    assert_eq!(snap.results[5].error_code, Some(HostErrorCode::OutputLimit));
+
+    let hostkey = collect_host_snapshot(
+        &HostConfig {
+            id: "hk".into(),
+            ssh_alias: "hostkey_alias".into(),
+        },
+        &opts,
+    )
+    .await;
+    assert_eq!(
+        hostkey.results[0].error_code,
+        Some(HostErrorCode::HostKeyRejected)
+    );
+
+    let denied = collect_host_snapshot(
+        &HostConfig {
+            id: "dn".into(),
+            ssh_alias: "denied_alias".into(),
+        },
+        &opts,
+    )
+    .await;
+    assert_eq!(
+        denied.results[0].error_code,
+        Some(HostErrorCode::AccessDenied)
+    );
+
+    let missing = collect_host_snapshot(
+        &HostConfig {
+            id: "ms".into(),
+            ssh_alias: "missing_alias".into(),
+        },
+        &opts,
+    )
+    .await;
+    assert_eq!(
+        missing.results[0].error_code,
+        Some(HostErrorCode::CollectorMissing)
+    );
+
+    let transport = collect_host_snapshot(
+        &HostConfig {
+            id: "tr".into(),
+            ssh_alias: "transport_alias".into(),
+        },
+        &opts,
+    )
+    .await;
+    assert_eq!(
+        transport.results[0].error_code,
+        Some(HostErrorCode::TransportFailed)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fleet_marks_skipped_hosts_budget_exhausted() {
+    let tmp = TempDir::new().unwrap();
+    let mock = create_mock_ssh(tmp.path());
+
+    let opts = RunnerOptions {
+        ssh_program: mock.into_os_string(),
+        use_openssh_flags: false,
+        max_concurrency: 1,
+        host_timeout: Duration::from_millis(500),
+        fleet_budget: Duration::from_millis(250),
+        max_response_bytes: 65_536,
+    };
+
+    let hosts = vec![
+        HostConfig {
+            id: "slow1".into(),
+            ssh_alias: "timeout_alias".into(),
+        },
+        HostConfig {
+            id: "queued2".into(),
+            ssh_alias: "ok_alias".into(),
+        },
+    ];
+
+    let snap = collect_fleet_snapshot(&hosts, &opts).await;
+    assert_eq!(snap.results.len(), 2);
+    assert_eq!(snap.results[0].state, HostState::Timeout);
+    assert_eq!(snap.results[1].state, HostState::Error);
+    assert_eq!(
+        snap.results[1].error_code,
+        Some(HostErrorCode::BudgetExhausted)
+    );
+}

@@ -1,0 +1,160 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ServerHandler, ServiceExt, transport::stdio};
+use serde_json::{Map, Value};
+
+use crate::collector::collect_local_snapshot;
+use crate::config::load_config;
+use crate::schema::{ListInput, ListOutput, ResolvedStatusRequest, StatusInput};
+use crate::ssh::{RunnerOptions, collect_fleet_snapshot, collect_host_snapshot};
+use crate::{MODULE, REVISION};
+
+const LIST_INPUT_SCHEMA: &str = include_str!("../schema/list-input.schema.json");
+const LIST_OUTPUT_SCHEMA: &str = include_str!("../schema/list-output.schema.json");
+const STATUS_INPUT_SCHEMA: &str = include_str!("../schema/status-input.schema.json");
+const STATUS_OUTPUT_SCHEMA: &str = include_str!("../schema/status-output.schema.json");
+
+fn parse_schema_object(raw: &str) -> Arc<Map<String, Value>> {
+    let value: Value = serde_json::from_str(raw).expect("embedded schema must be valid JSON");
+    let map = value
+        .as_object()
+        .expect("embedded schema must be a JSON object")
+        .clone();
+    Arc::new(map)
+}
+
+fn read_only_annotations() -> ToolAnnotations {
+    ToolAnnotations::new()
+        .read_only(true)
+        .destructive(false)
+        .idempotent(true)
+        .open_world(false)
+}
+
+#[derive(Clone)]
+pub struct CheckServer {
+    config_path: Option<PathBuf>,
+    runner_options: RunnerOptions,
+}
+
+impl CheckServer {
+    pub fn new(config_path: Option<PathBuf>, runner_options: RunnerOptions) -> Self {
+        Self {
+            config_path,
+            runner_options,
+        }
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        let mut list_tool = Tool::new(
+            "check.list",
+            "List configured aliases without contacting hosts.",
+            parse_schema_object(LIST_INPUT_SCHEMA),
+        );
+        list_tool.output_schema = Some(parse_schema_object(LIST_OUTPUT_SCHEMA));
+        list_tool.annotations = Some(read_only_annotations());
+
+        let mut status_tool = Tool::new(
+            "check.status",
+            "Read local, named or fleet CPU, memory and disk counters.",
+            parse_schema_object(STATUS_INPUT_SCHEMA),
+        );
+        status_tool.output_schema = Some(parse_schema_object(STATUS_OUTPUT_SCHEMA));
+        status_tool.annotations = Some(read_only_annotations());
+
+        vec![list_tool, status_tool]
+    }
+}
+
+impl ServerHandler for CheckServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("joons-check", REVISION).with_title(MODULE))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args_value = Value::Object(request.arguments.unwrap_or_default());
+
+        // Parser errors can include private file paths and entire TOML lines.
+        let inventory = || {
+            load_config(self.config_path.as_deref()).map_err(|_| {
+                ErrorData::internal_error("Host configuration unavailable or invalid", None)
+            })
+        };
+        match request.name.as_ref() {
+            "check.list" => {
+                let _input: ListInput = serde_json::from_value(args_value).map_err(|e| {
+                    ErrorData::invalid_params(format!("invalid check.list arguments: {e}"), None)
+                })?;
+
+                let cfg = inventory()?;
+                let output = ListOutput::new(cfg.host_ids());
+                let value = serde_json::to_value(output)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(value).into())
+            }
+            "check.status" => {
+                let input: StatusInput = serde_json::from_value(args_value).map_err(|e| {
+                    ErrorData::invalid_params(format!("invalid check.status arguments: {e}"), None)
+                })?;
+                let resolved = input
+                    .resolve()
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+
+                let output = match resolved {
+                    ResolvedStatusRequest::Local => collect_local_snapshot().await,
+                    ResolvedStatusRequest::Host(id) => {
+                        let cfg = inventory()?;
+                        let host = cfg.find_host(&id).ok_or_else(|| {
+                            ErrorData::invalid_params(
+                                format!("host alias '{id}' is not configured"),
+                                None,
+                            )
+                        })?;
+                        collect_host_snapshot(host, &self.runner_options).await
+                    }
+                    ResolvedStatusRequest::Fleet => {
+                        let cfg = inventory()?;
+                        collect_fleet_snapshot(&cfg.hosts, &self.runner_options).await
+                    }
+                };
+
+                let value = serde_json::to_value(output)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(value).into())
+            }
+            other => Err(ErrorData::invalid_params(
+                format!("unknown tool '{other}'"),
+                None,
+            )),
+        }
+    }
+}
+
+pub async fn serve_stdio(
+    config_path: Option<PathBuf>,
+    runner_options: RunnerOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server = CheckServer::new(config_path, runner_options);
+    server.serve(stdio()).await?.waiting().await?;
+    Ok(())
+}
