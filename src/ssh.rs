@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 use crate::SCHEMA_VERSION;
 use crate::config::HostConfig;
 use crate::error::HostErrorCode;
+use crate::ip::{IpOutput, IpReport};
 use crate::schema::{HostReport, Scope, StatusOutput};
 
 pub const MAX_CONCURRENCY: usize = 6;
@@ -18,6 +19,7 @@ pub const FLEET_BUDGET: Duration = Duration::from_millis(6000);
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
 pub const MAX_STDERR_BYTES: usize = 8_192;
 pub const FIXED_REMOTE_COMMAND: &str = "joons-check local --json";
+pub const IP_REMOTE_COMMAND: &str = "joons-check ip --json";
 
 /// Runtime limits and OpenSSH executable configuration.
 #[derive(Debug, Clone)]
@@ -45,6 +47,10 @@ impl Default for RunnerOptions {
 }
 
 fn build_ssh_command(opts: &RunnerOptions, ssh_alias: &str) -> Command {
+    build_ssh_command_for(opts, ssh_alias, FIXED_REMOTE_COMMAND)
+}
+
+fn build_ssh_command_for(opts: &RunnerOptions, ssh_alias: &str, remote_command: &str) -> Command {
     let mut cmd = Command::new(&opts.ssh_program);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -78,10 +84,10 @@ fn build_ssh_command(opts: &RunnerOptions, ssh_alias: &str) -> Command {
             "ConnectTimeout=4",
             "--",
             ssh_alias,
-            FIXED_REMOTE_COMMAND,
+            remote_command,
         ]);
     } else {
-        cmd.args([ssh_alias, FIXED_REMOTE_COMMAND]);
+        cmd.args([ssh_alias, remote_command]);
     }
     cmd
 }
@@ -354,6 +360,143 @@ pub async fn collect_fleet_snapshot(hosts: &[HostConfig], opts: &RunnerOptions) 
     }
 
     StatusOutput::new(Scope::Fleet, started.elapsed().as_millis() as u64, results)
+}
+
+/// Queries one remote host's public IP/location over OpenSSH.
+pub async fn collect_remote_ip(
+    host: &HostConfig,
+    opts: &RunnerOptions,
+    deadline: Duration,
+) -> IpReport {
+    let started = Instant::now();
+    let mut cmd = build_ssh_command_for(opts, &host.ssh_alias, IP_REMOTE_COMMAND);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return IpReport::error(
+                &host.id,
+                started.elapsed().as_millis() as u64,
+                format!("ssh spawn failed: {e}"),
+            );
+        }
+    };
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let max_bytes = opts.max_response_bytes;
+    let work = async {
+        let (out_res, err_res) = tokio::join!(
+            read_bounded(&mut stdout, max_bytes),
+            read_bounded(&mut stderr, MAX_STDERR_BYTES)
+        );
+        let (stdout_bytes, exceeded) = out_res?;
+        let (stderr_bytes, _) = err_res?;
+        if exceeded {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Ok::<_, std::io::Error>((None, stdout_bytes, stderr_bytes, true));
+        }
+        let status = child.wait().await?;
+        Ok((Some(status), stdout_bytes, stderr_bytes, false))
+    };
+    match tokio::time::timeout(deadline, work).await {
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let mut r = IpReport::error(
+                &host.id,
+                started.elapsed().as_millis() as u64,
+                "DEADLINE_EXCEEDED",
+            );
+            r.state = "timeout".to_string();
+            r
+        }
+        Ok(Err(e)) => IpReport::error(
+            &host.id,
+            started.elapsed().as_millis() as u64,
+            format!("ssh I/O error: {e}"),
+        ),
+        Ok(Ok((_, _, _, true))) => IpReport::error(
+            &host.id,
+            started.elapsed().as_millis() as u64,
+            "OUTPUT_LIMIT",
+        ),
+        Ok(Ok((Some(status), stdout_bytes, stderr_bytes, false))) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if !status.success() {
+                let code =
+                    classify_nonzero_exit(status.code(), &String::from_utf8_lossy(&stderr_bytes));
+                return IpReport::error(&host.id, elapsed_ms, code.as_str());
+            }
+            match serde_json::from_slice::<IpOutput>(&stdout_bytes) {
+                Ok(env) if env.scope == Scope::Local && env.results.len() == 1 => {
+                    let mut report = env.results.into_iter().next().unwrap();
+                    report.id = host.id.clone();
+                    report.elapsed_ms = elapsed_ms;
+                    report
+                }
+                _ => IpReport::error(&host.id, elapsed_ms, "INVALID_RESPONSE"),
+            }
+        }
+        Ok(Ok((None, _, _, false))) => IpReport::error(
+            &host.id,
+            started.elapsed().as_millis() as u64,
+            "TRANSPORT_FAILED",
+        ),
+    }
+}
+
+pub async fn collect_host_ip(host: &HostConfig, opts: &RunnerOptions) -> IpOutput {
+    let started = Instant::now();
+    let report = collect_remote_ip(host, opts, opts.host_timeout).await;
+    IpOutput::new(
+        Scope::Host,
+        started.elapsed().as_millis() as u64,
+        vec![report],
+    )
+}
+
+pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpOutput {
+    let started = Instant::now();
+    let fleet_deadline = started + opts.fleet_budget;
+    let semaphore = Arc::new(Semaphore::new(opts.max_concurrency.max(1)));
+    let opts = Arc::new(opts.clone());
+    let mut handles = Vec::with_capacity(hosts.len());
+    for host in hosts.iter().cloned() {
+        let host_id = host.id.clone();
+        let sem = Arc::clone(&semaphore);
+        let opts = Arc::clone(&opts);
+        handles.push((
+            host_id,
+            tokio::spawn(async move {
+                let now = Instant::now();
+                if now >= fleet_deadline {
+                    return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED");
+                }
+                let remaining = fleet_deadline.saturating_duration_since(now);
+                let permit = match tokio::time::timeout(remaining, sem.acquire_owned()).await {
+                    Ok(Ok(p)) => p,
+                    _ => return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED"),
+                };
+                let remaining = fleet_deadline.saturating_duration_since(Instant::now());
+                let report =
+                    collect_remote_ip(&host, &opts, opts.host_timeout.min(remaining)).await;
+                drop(permit);
+                report
+            }),
+        ));
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for (host_id, handle) in handles {
+        match handle.await {
+            Ok(r) => results.push(r),
+            Err(_) => results.push(IpReport::error(
+                host_id,
+                started.elapsed().as_millis() as u64,
+                "COLLECTION_FAILED",
+            )),
+        }
+    }
+    IpOutput::new(Scope::Fleet, started.elapsed().as_millis() as u64, results)
 }
 
 #[cfg(test)]

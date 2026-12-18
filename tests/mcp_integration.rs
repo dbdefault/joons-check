@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use tokio::process::Command;
 
 #[tokio::test]
-async fn mcp_stdio_exposes_exact_two_read_only_tools_and_valid_schemas() {
+async fn mcp_stdio_exposes_exact_three_read_only_tools_and_valid_schemas() {
     let tmp = TempDir::new().unwrap();
     let cfg_path = tmp.path().join("hosts.toml");
     fs::write(
@@ -48,7 +48,7 @@ ssh_alias = "lab-readonly"
 
     // 1. Verify exact tool set and read-only annotations
     let tools = client.list_all_tools().await.expect("list_all_tools");
-    assert_eq!(tools.len(), 2, "must expose exactly two tools");
+    assert_eq!(tools.len(), 3, "must expose exactly three tools");
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let list_in_schema: Value = serde_json::from_str(

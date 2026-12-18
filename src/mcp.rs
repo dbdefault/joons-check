@@ -12,8 +12,11 @@ use serde_json::{Map, Value};
 
 use crate::collector::collect_local_snapshot;
 use crate::config::load_config;
+use crate::ip::collect_local_ip;
 use crate::schema::{ListInput, ListOutput, ResolvedStatusRequest, StatusInput};
-use crate::ssh::{RunnerOptions, collect_fleet_snapshot, collect_host_snapshot};
+use crate::ssh::{
+    RunnerOptions, collect_fleet_ip, collect_fleet_snapshot, collect_host_ip, collect_host_snapshot,
+};
 use crate::{MODULE, REVISION};
 
 const LIST_INPUT_SCHEMA: &str = include_str!("../schema/list-input.schema.json");
@@ -69,7 +72,14 @@ impl CheckServer {
         status_tool.output_schema = Some(parse_schema_object(STATUS_OUTPUT_SCHEMA));
         status_tool.annotations = Some(read_only_annotations());
 
-        vec![list_tool, status_tool]
+        let mut ip_tool = Tool::new(
+            "check.ip",
+            "Measure public IP, country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Use before choosing search.cn vs search.global.",
+            parse_schema_object(STATUS_INPUT_SCHEMA),
+        );
+        ip_tool.annotations = Some(read_only_annotations());
+
+        vec![list_tool, status_tool, ip_tool]
     }
 }
 
@@ -138,6 +148,34 @@ impl ServerHandler for CheckServer {
                     }
                 };
 
+                let value = serde_json::to_value(output)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(value).into())
+            }
+            "check.ip" => {
+                let input: StatusInput = serde_json::from_value(args_value).map_err(|e| {
+                    ErrorData::invalid_params(format!("invalid check.ip arguments: {e}"), None)
+                })?;
+                let resolved = input
+                    .resolve()
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+                let output = match resolved {
+                    ResolvedStatusRequest::Local => collect_local_ip("local").await,
+                    ResolvedStatusRequest::Host(id) => {
+                        let cfg = inventory()?;
+                        let host = cfg.find_host(&id).ok_or_else(|| {
+                            ErrorData::invalid_params(
+                                format!("host alias '{id}' is not configured"),
+                                None,
+                            )
+                        })?;
+                        collect_host_ip(host, &self.runner_options).await
+                    }
+                    ResolvedStatusRequest::Fleet => {
+                        let cfg = inventory()?;
+                        collect_fleet_ip(&cfg.hosts, &self.runner_options).await
+                    }
+                };
                 let value = serde_json::to_value(output)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 Ok(CallToolResult::structured(value).into())
