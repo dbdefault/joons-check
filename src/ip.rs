@@ -16,7 +16,7 @@ use crate::SCHEMA_VERSION;
 use crate::schema::Scope;
 
 pub const ATTRIBUTION: &str = "IP geolocation by DB-IP (CC BY 4.0)";
-pub const ECHO_URL: &str = "https://api.ipify.org";
+pub const ECHO_URL: &str = "https://icanhazip.com";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,7 +146,7 @@ async fn public_ip() -> Result<IpAddr, String> {
     let out = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::process::Command::new("curl")
-            .args(["-fsS", "--max-time", "4", ECHO_URL])
+            .args(["-4", "-fsS", "--max-time", "4", ECHO_URL])
             .output(),
     )
     .await
