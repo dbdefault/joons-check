@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "product": "JOONS 3.0",
+  "module": "JOONS Check 261218",
+  "revision": "261218",
+  "repository": "dbdefault/joons-check",
+  "transport": "stdio",
+  "executable": "joons-check",
+  "args": [
+    "serve"
+  ],
+  "targets": [
+    "windows-x86_64",
+    "linux-x86_64"
+  ],
+  "tools": [
+    {
+      "id": "check.list",
+      "category": "Systems/Inventory",
+      "description": "List configured aliases without contacting hosts."
+    },
+    {
+      "id": "check.status",
+      "category": "Systems/Snapshot",
+      "description": "Read local, named or fleet CPU, memory and disk counters."
+    }
+  ]
+}

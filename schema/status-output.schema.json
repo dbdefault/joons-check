@@ -1,0 +1,489 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "scope": {
+      "enum": [
+        "local",
+        "host",
+        "fleet"
+      ]
+    },
+    "elapsed_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/host"
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "scope",
+    "elapsed_ms",
+    "results"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "host": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+            },
+            "elapsed_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "state": {
+              "const": "ok"
+            },
+            "platform": {
+              "enum": [
+                "windows",
+                "linux"
+              ]
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9]{6}$"
+            },
+            "build_commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "observed_at": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            "cpu_usage_percent": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "cpu_sample_ms": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "memory_total_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "memory_available_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "uptime_seconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "disks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+                  },
+                  "total_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "available_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "id",
+                  "total_bytes",
+                  "available_bytes"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "error_code": {
+              "const": null
+            }
+          },
+          "required": [
+            "id",
+            "elapsed_ms",
+            "state",
+            "platform",
+            "revision",
+            "build_commit",
+            "observed_at",
+            "cpu_usage_percent",
+            "cpu_sample_ms",
+            "memory_total_bytes",
+            "memory_available_bytes",
+            "uptime_seconds",
+            "disks",
+            "error_code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+            },
+            "elapsed_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "state": {
+              "const": "partial"
+            },
+            "platform": {
+              "enum": [
+                "windows",
+                "linux"
+              ]
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9]{6}$"
+            },
+            "build_commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "observed_at": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            "cpu_usage_percent": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cpu_sample_ms": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "memory_total_bytes": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "memory_available_bytes": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "uptime_seconds": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "disks": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+                      },
+                      "total_bytes": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "available_bytes": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "total_bytes",
+                      "available_bytes"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "error_code": {
+              "const": "METRIC_UNAVAILABLE"
+            }
+          },
+          "required": [
+            "id",
+            "elapsed_ms",
+            "state",
+            "platform",
+            "revision",
+            "build_commit",
+            "observed_at",
+            "cpu_usage_percent",
+            "cpu_sample_ms",
+            "memory_total_bytes",
+            "memory_available_bytes",
+            "uptime_seconds",
+            "disks",
+            "error_code"
+          ],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "properties": {
+                "cpu_usage_percent": {
+                  "const": null
+                }
+              }
+            },
+            {
+              "properties": {
+                "cpu_sample_ms": {
+                  "const": null
+                }
+              }
+            },
+            {
+              "properties": {
+                "memory_total_bytes": {
+                  "const": null
+                }
+              }
+            },
+            {
+              "properties": {
+                "memory_available_bytes": {
+                  "const": null
+                }
+              }
+            },
+            {
+              "properties": {
+                "uptime_seconds": {
+                  "const": null
+                }
+              }
+            },
+            {
+              "properties": {
+                "disks": {
+                  "const": null
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+            },
+            "elapsed_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "state": {
+              "const": "timeout"
+            },
+            "platform": {
+              "const": null
+            },
+            "revision": {
+              "const": null
+            },
+            "build_commit": {
+              "const": null
+            },
+            "observed_at": {
+              "const": null
+            },
+            "cpu_usage_percent": {
+              "const": null
+            },
+            "cpu_sample_ms": {
+              "const": null
+            },
+            "memory_total_bytes": {
+              "const": null
+            },
+            "memory_available_bytes": {
+              "const": null
+            },
+            "uptime_seconds": {
+              "const": null
+            },
+            "disks": {
+              "const": null
+            },
+            "error_code": {
+              "const": "DEADLINE_EXCEEDED"
+            }
+          },
+          "required": [
+            "id",
+            "elapsed_ms",
+            "state",
+            "platform",
+            "revision",
+            "build_commit",
+            "observed_at",
+            "cpu_usage_percent",
+            "cpu_sample_ms",
+            "memory_total_bytes",
+            "memory_available_bytes",
+            "uptime_seconds",
+            "disks",
+            "error_code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+            },
+            "elapsed_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "state": {
+              "const": "error"
+            },
+            "platform": {
+              "const": null
+            },
+            "revision": {
+              "const": null
+            },
+            "build_commit": {
+              "const": null
+            },
+            "observed_at": {
+              "const": null
+            },
+            "cpu_usage_percent": {
+              "const": null
+            },
+            "cpu_sample_ms": {
+              "const": null
+            },
+            "memory_total_bytes": {
+              "const": null
+            },
+            "memory_available_bytes": {
+              "const": null
+            },
+            "uptime_seconds": {
+              "const": null
+            },
+            "disks": {
+              "const": null
+            },
+            "error_code": {
+              "enum": [
+                "TRANSPORT_FAILED",
+                "ACCESS_DENIED",
+                "HOST_KEY_REJECTED",
+                "INCOMPATIBLE_SCHEMA",
+                "COLLECTOR_MISSING",
+                "INVALID_RESPONSE",
+                "OUTPUT_LIMIT",
+                "COLLECTION_FAILED",
+                "BUDGET_EXHAUSTED"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "elapsed_ms",
+            "state",
+            "platform",
+            "revision",
+            "build_commit",
+            "observed_at",
+            "cpu_usage_percent",
+            "cpu_sample_ms",
+            "memory_total_bytes",
+            "memory_available_bytes",
+            "uptime_seconds",
+            "disks",
+            "error_code"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "if": {
+    "properties": {
+      "scope": {
+        "enum": [
+          "local",
+          "host"
+        ]
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "results": {
+        "minItems": 1,
+        "maxItems": 1
+      }
+    }
+  }
+}

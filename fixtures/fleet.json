@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "scope": "fleet",
+  "elapsed_ms": 2520,
+  "results": [
+    {
+      "id": "office",
+      "elapsed_ms": 320,
+      "state": "ok",
+      "platform": "linux",
+      "revision": "261218",
+      "build_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "observed_at": "2026-12-18T09:00:00Z",
+      "cpu_usage_percent": 14.9,
+      "cpu_sample_ms": 205,
+      "memory_total_bytes": 8589934592,
+      "memory_available_bytes": 4294967296,
+      "uptime_seconds": 1023,
+      "disks": [
+        {
+          "id": "vol1",
+          "total_bytes": 200000000000,
+          "available_bytes": 25000000000
+        }
+      ],
+      "error_code": null
+    },
+    {
+      "platform": null,
+      "revision": null,
+      "build_commit": null,
+      "observed_at": null,
+      "cpu_usage_percent": null,
+      "cpu_sample_ms": null,
+      "memory_total_bytes": null,
+      "memory_available_bytes": null,
+      "uptime_seconds": null,
+      "disks": null,
+      "id": "lab",
+      "elapsed_ms": 2500,
+      "state": "timeout",
+      "error_code": "DEADLINE_EXCEEDED"
+    },
+    {
+      "id": "desk",
+      "elapsed_ms": 320,
+      "state": "partial",
+      "platform": "windows",
+      "revision": "261218",
+      "build_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "observed_at": "2026-12-18T09:00:00Z",
+      "cpu_usage_percent": null,
+      "cpu_sample_ms": null,
+      "memory_total_bytes": 8589934592,
+      "memory_available_bytes": 4294967296,
+      "uptime_seconds": 1023,
+      "disks": [
+        {
+          "id": "vol1",
+          "total_bytes": 200000000000,
+          "available_bytes": 25000000000
+        }
+      ],
+      "error_code": "METRIC_UNAVAILABLE"
+    },
+    {
+      "platform": null,
+      "revision": null,
+      "build_commit": null,
+      "observed_at": null,
+      "cpu_usage_percent": null,
+      "cpu_sample_ms": null,
+      "memory_total_bytes": null,
+      "memory_available_bytes": null,
+      "uptime_seconds": null,
+      "disks": null,
+      "id": "remote",
+      "elapsed_ms": 120,
+      "state": "error",
+      "error_code": "TRANSPORT_FAILED"
+    }
+  ]
+}
