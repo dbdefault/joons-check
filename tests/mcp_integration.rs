@@ -156,5 +156,22 @@ ssh_alias = "lab-readonly"
         assert!(err.is_err(), "expected invalid_params error for {case}");
     }
 
+    // Do not echo operator configuration or private paths over MCP.
+    fs::write(&cfg_path, "unknown_field = 'PRIVATE_MARKER'").unwrap();
+    for (tool, args) in [
+        ("check.list", json!({})),
+        ("check.status", json!({"scope":"fleet"})),
+        ("check.status", json!({"scope":"host","id":"lab"})),
+    ] {
+        let err = client
+            .call_tool(
+                CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host configuration unavailable or invalid"));
+        assert!(!err.contains("PRIVATE_MARKER"));
+    }
     let _ = client.cancel().await;
 }

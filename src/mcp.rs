@@ -94,14 +94,19 @@ impl ServerHandler for CheckServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let args_value = Value::Object(request.arguments.unwrap_or_default());
 
+        // Parser errors can include private file paths and entire TOML lines.
+        let inventory = || {
+            load_config(self.config_path.as_deref()).map_err(|_| {
+                ErrorData::internal_error("Host configuration unavailable or invalid", None)
+            })
+        };
         match request.name.as_ref() {
             "check.list" => {
                 let _input: ListInput = serde_json::from_value(args_value).map_err(|e| {
                     ErrorData::invalid_params(format!("invalid check.list arguments: {e}"), None)
                 })?;
 
-                let cfg = load_config(self.config_path.as_deref())
-                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                let cfg = inventory()?;
                 let output = ListOutput::new(cfg.host_ids());
                 let value = serde_json::to_value(output)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -118,8 +123,7 @@ impl ServerHandler for CheckServer {
                 let output = match resolved {
                     ResolvedStatusRequest::Local => collect_local_snapshot().await,
                     ResolvedStatusRequest::Host(id) => {
-                        let cfg = load_config(self.config_path.as_deref())
-                            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                        let cfg = inventory()?;
                         let host = cfg.find_host(&id).ok_or_else(|| {
                             ErrorData::invalid_params(
                                 format!("host alias '{id}' is not configured"),
@@ -129,8 +133,7 @@ impl ServerHandler for CheckServer {
                         collect_host_snapshot(host, &self.runner_options).await
                     }
                     ResolvedStatusRequest::Fleet => {
-                        let cfg = load_config(self.config_path.as_deref())
-                            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                        let cfg = inventory()?;
                         collect_fleet_snapshot(&cfg.hosts, &self.runner_options).await
                     }
                 };
