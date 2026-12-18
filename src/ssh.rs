@@ -13,8 +13,8 @@ use crate::error::HostErrorCode;
 use crate::schema::{HostReport, Scope, StatusOutput};
 
 pub const MAX_CONCURRENCY: usize = 6;
-pub const HOST_TIMEOUT: Duration = Duration::from_millis(2500);
-pub const FLEET_BUDGET: Duration = Duration::from_millis(3000);
+pub const HOST_TIMEOUT: Duration = Duration::from_millis(5000);
+pub const FLEET_BUDGET: Duration = Duration::from_millis(6000);
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
 pub const MAX_STDERR_BYTES: usize = 8_192;
 pub const FIXED_REMOTE_COMMAND: &str = "joons-check local --json";
@@ -52,6 +52,17 @@ fn build_ssh_command(opts: &RunnerOptions, ssh_alias: &str) -> Command {
         .kill_on_drop(true);
 
     if opts.use_openssh_flags {
+        // SSH connection reuse: ControlMaster is not supported by Windows OpenSSH,
+        // so enable it only on Unix. Failure falls back to a plain connection.
+        #[cfg(not(windows))]
+        cmd.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ControlPath=~/.ssh/joons-check-%r@%h:%p",
+            "-o",
+            "ControlPersist=60",
+        ]);
         cmd.args([
             "-n",
             "-T",
@@ -64,7 +75,7 @@ fn build_ssh_command(opts: &RunnerOptions, ssh_alias: &str) -> Command {
             "-o",
             "ClearAllForwardings=yes",
             "-o",
-            "ConnectTimeout=2",
+            "ConnectTimeout=4",
             "--",
             ssh_alias,
             FIXED_REMOTE_COMMAND,
