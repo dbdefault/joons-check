@@ -23,6 +23,11 @@
       "id": "check.status",
       "category": "Systems/Snapshot",
       "description": "Read local, named or fleet CPU, memory and disk counters."
+    },
+    {
+      "id": "check.ip",
+      "category": "Systems/Network",
+      "description": "Measure public IP, country/city (DB-IP Lite) and china/global zone. Use before choosing search.cn vs search.global."
     }
   ]
 }

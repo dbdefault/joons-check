@@ -5,6 +5,7 @@
 pub mod collector;
 pub mod config;
 pub mod error;
+pub mod ip;
 pub mod mcp;
 pub mod schema;
 pub mod ssh;
