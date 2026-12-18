@@ -89,6 +89,13 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
     Ok((buf, exceeded))
 }
 
+/// Classifies a non-zero SSH or remote collector exit using exit status and
+/// unambiguous standard OpenSSH/shell stderr markers without locale-specific strings.
+///
+/// Note: On Windows OpenSSH Server with `cmd.exe`, missing commands typically return
+/// exit code `1` rather than `9009`. When a remote shell returns `1` with localized or
+/// ambiguous stderr, this function intentionally keeps `COLLECTION_FAILED` rather than
+/// guessing `COLLECTOR_MISSING` without sufficient evidence.
 fn classify_nonzero_exit(exit_code: Option<i32>, stderr_text: &str) -> HostErrorCode {
     let lower = stderr_text.to_ascii_lowercase();
 
@@ -107,11 +114,10 @@ fn classify_nonzero_exit(exit_code: Option<i32>, stderr_text: &str) -> HostError
         return HostErrorCode::AccessDenied;
     }
 
-    if exit_code == Some(127)
+    if matches!(exit_code, Some(127) | Some(9009))
         || lower.contains("command not found")
         || lower.contains("is not recognized as an internal or external command")
-        || lower.contains("no such file or directory")
-        || lower.contains("not found")
+        || lower.contains("is not recognized as the name of a cmdlet")
     {
         return HostErrorCode::CollectorMissing;
     }
@@ -337,4 +343,56 @@ pub async fn collect_fleet_snapshot(hosts: &[HostConfig], opts: &RunnerOptions) 
     }
 
     StatusOutput::new(Scope::Fleet, started.elapsed().as_millis() as u64, results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_exit_codes_without_locale_guessing() {
+        assert_eq!(
+            classify_nonzero_exit(Some(127), ""),
+            HostErrorCode::CollectorMissing
+        );
+        assert_eq!(
+            classify_nonzero_exit(Some(9009), ""),
+            HostErrorCode::CollectorMissing
+        );
+        assert_eq!(
+            classify_nonzero_exit(
+                Some(1),
+                "'joons-check' is not recognized as an internal or external command,"
+            ),
+            HostErrorCode::CollectorMissing
+        );
+        assert_eq!(
+            classify_nonzero_exit(
+                Some(1),
+                "joons-check : The term 'joons-check' is not recognized as the name of a cmdlet"
+            ),
+            HostErrorCode::CollectorMissing
+        );
+        // Localized or ambiguous exit 1 stays COLLECTION_FAILED without locale string matching
+        assert_eq!(
+            classify_nonzero_exit(Some(1), "unknown localized error message"),
+            HostErrorCode::CollectionFailed
+        );
+        assert_eq!(
+            classify_nonzero_exit(Some(1), "config file not found"),
+            HostErrorCode::CollectionFailed
+        );
+        assert_eq!(
+            classify_nonzero_exit(Some(255), "Host key verification failed."),
+            HostErrorCode::HostKeyRejected
+        );
+        assert_eq!(
+            classify_nonzero_exit(Some(255), "Permission denied (publickey)."),
+            HostErrorCode::AccessDenied
+        );
+        assert_eq!(
+            classify_nonzero_exit(Some(255), "Connection refused"),
+            HostErrorCode::TransportFailed
+        );
+    }
 }
