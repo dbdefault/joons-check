@@ -7,7 +7,7 @@ No background daemon, historical database, dashboard, health scoring, automatic 
 ## Features
 
 - **Standalone local snapshot**: `joons-check local --json` requires no configuration file.
-- **Parallel fleet collection**: queries up to 6 configured hosts concurrently over system OpenSSH with a 2.5s per-host deadline, 3.0s overall fleet budget, and 64 KiB per-host response limit.
+- **Parallel fleet collection**: queries up to 6 configured hosts concurrently over system OpenSSH with a 5.0s per-host deadline, 6.0s overall fleet budget, and 64 KiB per-host response limit.
 - **Read-only MCP server**: `joons-check serve` exposes exactly two read-only tools (`check.list`, `check.status`) over stdio with structured JSON output matching `schema/*.schema.json`.
 - **Zero-trust inventory boundary**: only aliases declared in the operator-owned TOML file can be queried; OpenSSH runs with `-n -T -x -a`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, and the fixed remote command `joons-check local --json`.
 
@@ -120,8 +120,8 @@ Example `check.status` arguments:
 Performance targets:
 - Local snapshot p95: `<= 1.0s`
 - 6 healthy hosts in parallel: `<= 2.0s`
-- Fleet including stalled/unresponsive hosts: `<= 3.0s`
-- Individual host deadline: `2.5s`
+- Fleet including stalled/unresponsive hosts: `<= 6.0s`
+- Individual host deadline: `5.0s`
 - Max concurrency: `6`
 - Max response size per host: `64 KiB`
 
