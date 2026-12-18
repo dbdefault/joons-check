@@ -1,0 +1,160 @@
+use std::fs;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use joons_check::schema::{ListOutput, Scope, StatusOutput};
+use rmcp::ServiceExt;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::TokioChildProcess;
+use serde_json::{Map, Value, json};
+use tempfile::TempDir;
+use tokio::process::Command;
+
+#[tokio::test]
+async fn mcp_stdio_exposes_exact_two_read_only_tools_and_valid_schemas() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("hosts.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[[hosts]]
+id = "office"
+ssh_alias = "office-readonly"
+
+[[hosts]]
+id = "lab"
+ssh_alias = "lab-readonly"
+"#,
+    )
+    .unwrap();
+
+    let exe = assert_cmd::cargo::cargo_bin!("joons-check");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--config", cfg_path.to_str().unwrap(), "serve"])
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let (transport, _) = TokioChildProcess::builder(cmd)
+        .stderr(Stdio::null())
+        .process_tree_cleanup(true)
+        .spawn()
+        .expect("spawn joons-check serve");
+
+    let client = tokio::time::timeout(Duration::from_secs(10), ().serve(transport))
+        .await
+        .expect("initialize timeout")
+        .expect("initialize mcp");
+
+    // 1. Verify exact tool set and read-only annotations
+    let tools = client.list_all_tools().await.expect("list_all_tools");
+    assert_eq!(tools.len(), 2, "must expose exactly two tools");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let list_in_schema: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("schema/list-input.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let list_out_schema: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("schema/list-output.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let status_in_schema: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("schema/status-input.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let status_out_schema: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("schema/status-output.schema.json")).unwrap(),
+    )
+    .unwrap();
+
+    let list_tool = tools
+        .iter()
+        .find(|t| t.name.as_ref() == "check.list")
+        .expect("check.list present");
+    assert_eq!(
+        list_tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint),
+        Some(true)
+    );
+    assert_eq!(
+        Value::Object(list_tool.input_schema.as_ref().clone()),
+        list_in_schema
+    );
+    assert_eq!(
+        list_tool
+            .output_schema
+            .as_ref()
+            .map(|m| Value::Object(m.as_ref().clone())),
+        Some(list_out_schema)
+    );
+
+    let status_tool = tools
+        .iter()
+        .find(|t| t.name.as_ref() == "check.status")
+        .expect("check.status present");
+    assert_eq!(
+        status_tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint),
+        Some(true)
+    );
+    assert_eq!(
+        Value::Object(status_tool.input_schema.as_ref().clone()),
+        status_in_schema
+    );
+    assert_eq!(
+        status_tool
+            .output_schema
+            .as_ref()
+            .map(|m| Value::Object(m.as_ref().clone())),
+        Some(status_out_schema)
+    );
+
+    // 2. Call check.list
+    let list_res = client
+        .call_tool(CallToolRequestParams::new("check.list"))
+        .await
+        .expect("call check.list");
+    assert_ne!(list_res.is_error, Some(true));
+    let list_val = list_res.structured_content.expect("structured_content");
+    let list_out: ListOutput = serde_json::from_value(list_val).unwrap();
+    assert_eq!(list_out.schema_version, 1);
+    assert_eq!(list_out.hosts, vec!["office", "lab"]);
+
+    // 3. Call check.status with default {} -> local
+    let local_res = client
+        .call_tool(CallToolRequestParams::new("check.status"))
+        .await
+        .expect("call check.status {}");
+    assert_ne!(local_res.is_error, Some(true));
+    let local_val = local_res.structured_content.expect("structured_content");
+    let local_out: StatusOutput = serde_json::from_value(local_val).unwrap();
+    assert_eq!(local_out.schema_version, 1);
+    assert_eq!(local_out.scope, Scope::Local);
+    assert_eq!(local_out.results.len(), 1);
+    assert_eq!(local_out.results[0].id, "local");
+    local_out.results[0].validate().expect("valid local report");
+
+    // 4. Reject invalid check.status requests before spawning
+    let invalid_cases = [
+        json!({"scope": "host"}),
+        json!({"id": "office"}),
+        json!({"scope": "fleet", "id": "office"}),
+        json!({"scope": "host", "id": "local"}),
+        json!({"scope": "host", "id": "not_in_config"}),
+        json!({"command": "whoami"}),
+    ];
+    for case in invalid_cases {
+        let map: Map<String, Value> = case.as_object().unwrap().clone();
+        let err = client
+            .call_tool(CallToolRequestParams::new("check.status").with_arguments(map))
+            .await;
+        assert!(err.is_err(), "expected invalid_params error for {case}");
+    }
+
+    let _ = client.cancel().await;
+}

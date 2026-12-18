@@ -1,0 +1,340 @@
+use std::ffi::OsString;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+
+use crate::SCHEMA_VERSION;
+use crate::config::HostConfig;
+use crate::error::HostErrorCode;
+use crate::schema::{HostReport, Scope, StatusOutput};
+
+pub const MAX_CONCURRENCY: usize = 6;
+pub const HOST_TIMEOUT: Duration = Duration::from_millis(2500);
+pub const FLEET_BUDGET: Duration = Duration::from_millis(3000);
+pub const MAX_RESPONSE_BYTES: usize = 65_536;
+pub const MAX_STDERR_BYTES: usize = 8_192;
+pub const FIXED_REMOTE_COMMAND: &str = "joons-check local --json";
+
+/// Runtime limits and OpenSSH executable configuration.
+#[derive(Debug, Clone)]
+pub struct RunnerOptions {
+    pub ssh_program: OsString,
+    /// When true, invokes `ssh_program` with strict OpenSSH flags; false is used only by tests with mock scripts.
+    pub use_openssh_flags: bool,
+    pub max_concurrency: usize,
+    pub host_timeout: Duration,
+    pub fleet_budget: Duration,
+    pub max_response_bytes: usize,
+}
+
+impl Default for RunnerOptions {
+    fn default() -> Self {
+        Self {
+            ssh_program: OsString::from("ssh"),
+            use_openssh_flags: true,
+            max_concurrency: MAX_CONCURRENCY,
+            host_timeout: HOST_TIMEOUT,
+            fleet_budget: FLEET_BUDGET,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+fn build_ssh_command(opts: &RunnerOptions, ssh_alias: &str) -> Command {
+    let mut cmd = Command::new(&opts.ssh_program);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    if opts.use_openssh_flags {
+        cmd.args([
+            "-n",
+            "-T",
+            "-x",
+            "-a",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ConnectTimeout=2",
+            "--",
+            ssh_alias,
+            FIXED_REMOTE_COMMAND,
+        ]);
+    } else {
+        cmd.args([ssh_alias, FIXED_REMOTE_COMMAND]);
+    }
+    cmd
+}
+
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((limit + 1) as u64);
+    limited.read_to_end(&mut buf).await?;
+    let exceeded = buf.len() > limit;
+    if exceeded {
+        buf.truncate(limit);
+    }
+    Ok((buf, exceeded))
+}
+
+fn classify_nonzero_exit(exit_code: Option<i32>, stderr_text: &str) -> HostErrorCode {
+    let lower = stderr_text.to_ascii_lowercase();
+
+    if lower.contains("host key verification failed")
+        || lower.contains("remote host identification has changed")
+        || lower.contains("offending")
+        || lower.contains("known_hosts")
+    {
+        return HostErrorCode::HostKeyRejected;
+    }
+
+    if lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("too many authentication failures")
+    {
+        return HostErrorCode::AccessDenied;
+    }
+
+    if exit_code == Some(127)
+        || lower.contains("command not found")
+        || lower.contains("is not recognized as an internal or external command")
+        || lower.contains("no such file or directory")
+        || lower.contains("not found")
+    {
+        return HostErrorCode::CollectorMissing;
+    }
+
+    if exit_code == Some(255)
+        || lower.contains("could not resolve hostname")
+        || lower.contains("connection refused")
+        || lower.contains("connection timed out")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection closed")
+        || lower.contains("connection reset")
+    {
+        return HostErrorCode::TransportFailed;
+    }
+
+    HostErrorCode::CollectionFailed
+}
+
+fn parse_and_validate_remote_response(
+    host_id: &str,
+    elapsed_ms: u64,
+    stdout_bytes: &[u8],
+) -> HostReport {
+    let raw_value: serde_json::Value = match serde_json::from_slice(stdout_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(host = host_id, error = %e, "invalid JSON from remote collector");
+            return HostReport::error(host_id, elapsed_ms, HostErrorCode::InvalidResponse);
+        }
+    };
+
+    if let Some(version) = raw_value.get("schema_version")
+        && version.as_u64() != Some(u64::from(SCHEMA_VERSION))
+    {
+        return HostReport::error(host_id, elapsed_ms, HostErrorCode::IncompatibleSchema);
+    }
+
+    let envelope: StatusOutput = match serde_json::from_value(raw_value) {
+        Ok(env) => env,
+        Err(e) => {
+            tracing::warn!(host = host_id, error = %e, "remote response failed envelope decoding");
+            return HostReport::error(host_id, elapsed_ms, HostErrorCode::InvalidResponse);
+        }
+    };
+
+    if envelope.schema_version != SCHEMA_VERSION {
+        return HostReport::error(host_id, elapsed_ms, HostErrorCode::IncompatibleSchema);
+    }
+
+    if envelope.scope != Scope::Local || envelope.results.len() != 1 {
+        return HostReport::error(host_id, elapsed_ms, HostErrorCode::InvalidResponse);
+    }
+
+    let mut report = envelope.results.into_iter().next().unwrap();
+    report.id = host_id.to_string();
+    report.elapsed_ms = elapsed_ms;
+
+    if let Err(reason) = report.validate() {
+        tracing::warn!(host = host_id, reason = %reason, "remote host report failed invariant check");
+        return HostReport::error(host_id, elapsed_ms, HostErrorCode::InvalidResponse);
+    }
+
+    report
+}
+
+/// Queries one remote host over OpenSSH within the given deadline.
+pub async fn collect_remote_host(
+    host: &HostConfig,
+    opts: &RunnerOptions,
+    deadline: Duration,
+) -> HostReport {
+    let started = Instant::now();
+
+    let mut cmd = build_ssh_command(opts, &host.ssh_alias);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(host = %host.id, error = %e, "failed to spawn ssh process");
+            return HostReport::error(
+                &host.id,
+                started.elapsed().as_millis() as u64,
+                HostErrorCode::TransportFailed,
+            );
+        }
+    };
+
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+
+    let max_bytes = opts.max_response_bytes;
+    let work = async {
+        let out_fut = read_bounded(&mut stdout, max_bytes);
+        let err_fut = read_bounded(&mut stderr, MAX_STDERR_BYTES);
+        let (out_res, err_res) = tokio::join!(out_fut, err_fut);
+
+        let (stdout_bytes, stdout_exceeded) = out_res?;
+        let (stderr_bytes, _) = err_res?;
+
+        if stdout_exceeded {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Ok::<_, std::io::Error>((None, stdout_bytes, stderr_bytes, true));
+        }
+
+        let status = child.wait().await?;
+        Ok((Some(status), stdout_bytes, stderr_bytes, false))
+    };
+
+    match tokio::time::timeout(deadline, work).await {
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            HostReport::timeout(&host.id, started.elapsed().as_millis() as u64)
+        }
+        Ok(Err(e)) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            tracing::warn!(host = %host.id, error = %e, "ssh I/O error");
+            HostReport::error(
+                &host.id,
+                started.elapsed().as_millis() as u64,
+                HostErrorCode::TransportFailed,
+            )
+        }
+        Ok(Ok((_, _, _, true))) => HostReport::error(
+            &host.id,
+            started.elapsed().as_millis() as u64,
+            HostErrorCode::OutputLimit,
+        ),
+        Ok(Ok((Some(status), stdout_bytes, stderr_bytes, false))) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if status.success() {
+                parse_and_validate_remote_response(&host.id, elapsed_ms, &stdout_bytes)
+            } else {
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                let code = classify_nonzero_exit(status.code(), &stderr_text);
+                tracing::debug!(
+                    host = %host.id,
+                    exit_code = ?status.code(),
+                    error_code = code.as_str(),
+                    "remote ssh command failed"
+                );
+                HostReport::error(&host.id, elapsed_ms, code)
+            }
+        }
+        Ok(Ok((None, _, _, false))) => HostReport::error(
+            &host.id,
+            started.elapsed().as_millis() as u64,
+            HostErrorCode::TransportFailed,
+        ),
+    }
+}
+
+/// Queries a single configured host and wraps it in a `scope = "host"` envelope.
+pub async fn collect_host_snapshot(host: &HostConfig, opts: &RunnerOptions) -> StatusOutput {
+    let started = Instant::now();
+    let report = collect_remote_host(host, opts, opts.host_timeout).await;
+    StatusOutput::new(
+        Scope::Host,
+        started.elapsed().as_millis() as u64,
+        vec![report],
+    )
+}
+
+/// Queries all configured hosts concurrently (bounded by `max_concurrency` and `fleet_budget`),
+/// preserving exact configuration order.
+pub async fn collect_fleet_snapshot(hosts: &[HostConfig], opts: &RunnerOptions) -> StatusOutput {
+    let started = Instant::now();
+    if hosts.is_empty() {
+        return StatusOutput::new(Scope::Fleet, 0, Vec::new());
+    }
+
+    let fleet_deadline = started + opts.fleet_budget;
+    let semaphore = Arc::new(Semaphore::new(opts.max_concurrency.max(1)));
+    let opts = Arc::new(opts.clone());
+
+    let mut handles = Vec::with_capacity(hosts.len());
+    for host in hosts.iter().cloned() {
+        let host_id = host.id.clone();
+        let sem = Arc::clone(&semaphore);
+        let opts = Arc::clone(&opts);
+        let handle = tokio::spawn(async move {
+            let now = Instant::now();
+            if now >= fleet_deadline {
+                return HostReport::error(&host.id, 0, HostErrorCode::BudgetExhausted);
+            }
+            let remaining_for_slot = fleet_deadline.saturating_duration_since(now);
+            let permit = match tokio::time::timeout(remaining_for_slot, sem.acquire_owned()).await {
+                Ok(Ok(p)) => p,
+                _ => {
+                    return HostReport::error(&host.id, 0, HostErrorCode::BudgetExhausted);
+                }
+            };
+
+            let after_slot = Instant::now();
+            if after_slot >= fleet_deadline {
+                drop(permit);
+                return HostReport::error(&host.id, 0, HostErrorCode::BudgetExhausted);
+            }
+            let remaining = fleet_deadline.saturating_duration_since(after_slot);
+            let effective_timeout = opts.host_timeout.min(remaining);
+            let report = collect_remote_host(&host, &opts, effective_timeout).await;
+            drop(permit);
+            report
+        });
+        handles.push((host_id, handle));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for (host_id, handle) in handles {
+        match handle.await {
+            Ok(report) => results.push(report),
+            Err(e) => {
+                tracing::error!(host = %host_id, error = %e, "fleet worker task panicked");
+                results.push(HostReport::error(
+                    host_id,
+                    started.elapsed().as_millis() as u64,
+                    HostErrorCode::CollectionFailed,
+                ));
+            }
+        }
+    }
+
+    StatusOutput::new(Scope::Fleet, started.elapsed().as_millis() as u64, results)
+}

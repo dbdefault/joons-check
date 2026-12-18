@@ -1,33 +1,143 @@
 # JOONS 3.0 · JOONS Check 261218
 
-An on-demand, read-only Windows and Linux snapshot for AI clients. This MIT preview publishes the contract and synthetic examples. The collector, SSH transport and executable packages are pending. No daemon, history, dashboard, health score or remediation.
+An on-demand, read-only Windows and Linux host snapshot module for AI clients and operators. Built in Rust (edition 2024) under the MIT license, JOONS Check collects CPU, memory, fixed-disk, and uptime counters locally via `sysinfo` and across configured hosts in parallel over system OpenSSH.
 
-## Use the contract
+No background daemon, historical database, dashboard, health scoring, automatic remediation, or arbitrary remote command execution. JOONS Check reports verified measurements; judgment stays with the operator or AI client.
 
-Read [the shared module standard](STANDARD.md), [the module manifest](module.json) and [the mixed fleet response](fixtures/fleet.json). Use Python 3.10+ with jsonschema 4.x for the specification tests.
+## Features
 
-    python -m pip install "jsonschema[format]>=4,<5"
-    python tests/contracts.py
+- **Standalone local snapshot**: `joons-check local --json` requires no configuration file.
+- **Parallel fleet collection**: queries up to 6 configured hosts concurrently over system OpenSSH with a 2.5s per-host deadline, 3.0s overall fleet budget, and 64 KiB per-host response limit.
+- **Read-only MCP server**: `joons-check serve` exposes exactly two read-only tools (`check.list`, `check.status`) over stdio with structured JSON output matching `schema/*.schema.json`.
+- **Zero-trust inventory boundary**: only aliases declared in the operator-owned TOML file can be queried; OpenSSH runs with `-n -T -x -a`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, and the fixed remote command `joons-check local --json`.
 
-The planned CLI exposes local --json, list, host <alias>, fleet --json and serve. A standalone local snapshot needs no configuration. The stdio server exposes exactly two read-only tools. Structured results must match the corresponding output schema.
+## Installation
 
-| Tool | Input | Output |
-| --- | --- | --- |
-| check.list | [Empty object](schema/list-input.schema.json) | [Inventory aliases in configuration order](schema/list-output.schema.json), no connections |
-| check.status | [Local by default, explicit host or fleet](schema/status-input.schema.json) | [Snapshot](schema/status-output.schema.json) with one [row](schema/host-report.schema.json) per selected host |
+### From release archives
 
-Examples are `{}`, `{"scope":"host","id":"office"}` and `{"scope":"fleet"}`. Reserve local for this machine. Validate host membership before spawning a process. Reject invalid requests and configuration errors. Return per-host collection failures in a valid envelope. Preserve order, including skipped hosts. Set BUDGET_EXHAUSTED when no slot was available. A timeout gives no evidence of a power failure.
+Download the archive for your platform (`windows-x86_64` or `linux-x86_64`) together with `SHA256SUMS`, verify the checksum, and place `joons-check` (or `joons-check.exe`) on your `PATH`:
 
-## Collection contract
+```bash
+# Linux (x86_64)
+sha256sum -c SHA256SUMS
+chmod +x joons-check
+```
 
-Use sysinfo selective refresh. Sample CPU twice on the same System across MINIMUM_CPU_UPDATE_INTERVAL. Report elapsed milliseconds from monotonic clocks and observed_at in UTC RFC 3339. Byte counts are integers. Available memory and storage cannot exceed total capacity. Use opaque stable volume IDs for local fixed volumes, excluding network and removable media. Empty disks means a successful empty enumeration. Missing readings are null with METRIC_UNAVAILABLE. Failed requests have null metrics. Distinguish transport errors only when supported by evidence. Preserve the collector revision and build commit when measured. Reject incompatible wire versions independently of build revisions.
+```powershell
+# Windows (x86_64)
+Get-FileHash .\joons-check.exe -Algorithm SHA256
+```
 
-Read trusted, operator-owned TOML with unknown keys denied. Keep SSH destinations, keys and accounts outside the public repository.
+For remote fleet queries, install the `joons-check` binary on each target host so `joons-check local --json` is resolvable in the remote non-interactive SSH `PATH`. Remote Windows hosts require an already-configured OpenSSH Server and pre-verified `known_hosts` entries.
 
-    [[hosts]]
-    id = "office"
-    ssh_alias = "office-readonly"
+### Build from source
 
-Use system OpenSSH with a trusted alias, no stdin, PTY or forwarding, BatchMode and strict known-host checks. Run only the fixed remote command `joons-check local --json`. Never interpolate client strings. Require existing access including OpenSSH Server on remote Windows. Never enable services or accept keys automatically. Validate the remote local envelope and assign its inventory ID at the coordinator. Limit responses to 64 KiB per host. Bound concurrency to six and terminate children on cancellation or timeout. No retries.
+Requires Rust 1.95+ (edition 2024):
 
-Performance targets for six hosts are local p95 within one second, all online within two seconds, 2.5 seconds per host and three seconds overall including stalled hosts. Publish measurements only after native Windows and Linux testing. Keep partial and failed samples in timing reports.
+```bash
+cargo build --release --locked
+```
+
+To embed an explicit 40-character commit hash:
+
+```bash
+JOONS_BUILD_SHA=$(git rev-parse HEAD) cargo build --release --locked
+```
+
+## Configuration
+
+Remote host aliases are stored outside the repository in an operator-owned TOML file. Unknown keys, duplicate IDs, reserved ID `local`, and malformed SSH aliases are rejected.
+
+Default location:
+- **Linux**: `$XDG_CONFIG_HOME/joons-check/hosts.toml` or `~/.config/joons-check/hosts.toml`
+- **Windows**: `%APPDATA%\joons-check\hosts.toml`
+- **Override**: `--config <PATH>` flag or `JOONS_CHECK_CONFIG` environment variable
+
+Example `hosts.toml`:
+
+```toml
+[[hosts]]
+id = "office"
+ssh_alias = "office-readonly"
+
+[[hosts]]
+id = "lab"
+ssh_alias = "lab-readonly"
+```
+
+Keep private SSH hostnames, accounts, and keys in your local `~/.ssh/config` and `~/.ssh/known_hosts`. Never commit real inventories or credentials.
+
+## CLI Usage
+
+```bash
+joons-check local --json
+joons-check list
+joons-check list --json
+joons-check host office
+joons-check host office --json
+joons-check fleet --json
+joons-check serve
+```
+
+Pass `--config /path/to/hosts.toml` before any subcommand to use a custom inventory file.
+
+## MCP Server
+
+Launch `joons-check serve` over stdio. Standard output is reserved exclusively for MCP JSON-RPC frames; diagnostic logs (`tracing`) are written to standard error (`RUST_LOG=info` for verbose logs).
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "joons-check": {
+      "command": "joons-check",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+| Tool | Read-Only | Input Schema | Output Schema |
+| --- | --- | --- | --- |
+| `check.list` | Yes | [list-input.schema.json](schema/list-input.schema.json) | [list-output.schema.json](schema/list-output.schema.json) |
+| `check.status` | Yes | [status-input.schema.json](schema/status-input.schema.json) | [status-output.schema.json](schema/status-output.schema.json) |
+
+Example `check.status` arguments:
+- `{}` or `{"scope": "local"}` — local machine snapshot
+- `{"scope": "host", "id": "office"}` — single configured alias
+- `{"scope": "fleet"}` — all configured aliases in configuration order
+
+## Collection & Performance Contract
+
+- Selective `sysinfo` refresh: samples CPU twice on the same `System` instance across `MINIMUM_CPU_UPDATE_INTERVAL`.
+- Monotonic `elapsed_ms` and UTC RFC 3339 (`Z`) `observed_at`.
+- Integer byte counts with `available <= total` enforced for memory and every disk.
+- Opaque, deterministic local fixed volume IDs (`vol1`, `vol2`, ...); network and removable media are excluded.
+- Unreadable metrics return `null` with `state: "partial"` and `error_code: "METRIC_UNAVAILABLE"`.
+- Per-host failures (timeouts, transport errors, schema mismatch, output limit, budget exhaustion) are reported in-envelope without failing other hosts. A timeout (`DEADLINE_EXCEEDED`) never assumes power loss.
+
+Performance targets:
+- Local snapshot p95: `<= 1.0s`
+- 6 healthy hosts in parallel: `<= 2.0s`
+- Fleet including stalled/unresponsive hosts: `<= 3.0s`
+- Individual host deadline: `2.5s`
+- Max concurrency: `6`
+- Max response size per host: `64 KiB`
+
+## Local Verification
+
+Read [STANDARD.md](STANDARD.md) and [module.json](module.json). Run all local checks before opening a PR:
+
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+python3 tests/contracts.py
+```
+
+Contract tests require Python 3.10+ with `jsonschema[format]>=4,<5`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
