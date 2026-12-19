@@ -58,7 +58,7 @@ impl CheckServer {
     fn tools(&self) -> Vec<Tool> {
         let mut list_tool = Tool::new(
             "check.list",
-            "List configured aliases without contacting hosts.",
+            "List configured host ids (including the local gateway host and Shanghai when configured) without contacting hosts.",
             parse_schema_object(LIST_INPUT_SCHEMA),
         );
         list_tool.output_schema = Some(parse_schema_object(LIST_OUTPUT_SCHEMA));
@@ -66,7 +66,7 @@ impl CheckServer {
 
         let mut status_tool = Tool::new(
             "check.status",
-            "Read local, named or fleet CPU, memory and disk counters.",
+            "Read local, named or fleet CPU, memory and disk counters. Fleet includes the local host; a slow host times out in-envelope without blocking others.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         status_tool.output_schema = Some(parse_schema_object(STATUS_OUTPUT_SCHEMA));
@@ -74,7 +74,7 @@ impl CheckServer {
 
         let mut ip_tool = Tool::new(
             "check.ip",
-            "Measure public IP, country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Use before choosing search.searxng_cn vs search.searxng_global.",
+            "Measure public IP, country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet includes the local host. Route search by measured exit zone, not physical location; procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         ip_tool.annotations = Some(read_only_annotations());

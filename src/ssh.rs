@@ -8,9 +8,10 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use crate::SCHEMA_VERSION;
+use crate::collector::collect_local_report;
 use crate::config::HostConfig;
 use crate::error::HostErrorCode;
-use crate::ip::{IpOutput, IpReport};
+use crate::ip::{IpOutput, IpReport, collect_local_ip};
 use crate::schema::{HostReport, Scope, StatusOutput};
 
 pub const MAX_CONCURRENCY: usize = 6;
@@ -314,7 +315,13 @@ pub async fn collect_remote_host(
 /// Queries a single configured host and wraps it in a `scope = "host"` envelope.
 pub async fn collect_host_snapshot(host: &HostConfig, opts: &RunnerOptions) -> StatusOutput {
     let started = Instant::now();
-    let report = collect_remote_host(host, opts, opts.host_timeout).await;
+    let report = if host.local {
+        let mut report = collect_local_report().await;
+        report.id = host.id.clone();
+        report
+    } else {
+        collect_remote_host(host, opts, opts.host_timeout).await
+    };
     StatusOutput::new(
         Scope::Host,
         started.elapsed().as_millis() as u64,
@@ -359,7 +366,13 @@ pub async fn collect_fleet_snapshot(hosts: &[HostConfig], opts: &RunnerOptions) 
             }
             let remaining = fleet_deadline.saturating_duration_since(after_slot);
             let effective_timeout = opts.host_timeout.min(remaining);
-            let report = collect_remote_host(&host, &opts, effective_timeout).await;
+            let report = if host.local {
+                let mut report = collect_local_report().await;
+                report.id = host.id.clone();
+                report
+            } else {
+                collect_remote_host(&host, &opts, effective_timeout).await
+            };
             drop(permit);
             report
         });
@@ -469,7 +482,11 @@ pub async fn collect_remote_ip(
 
 pub async fn collect_host_ip(host: &HostConfig, opts: &RunnerOptions) -> IpOutput {
     let started = Instant::now();
-    let report = collect_remote_ip(host, opts, opts.host_timeout).await;
+    let report = if host.local {
+        collect_local_ip(&host.id).await.results.into_iter().next().unwrap()
+    } else {
+        collect_remote_ip(host, opts, opts.host_timeout).await
+    };
     IpOutput::new(
         Scope::Host,
         started.elapsed().as_millis() as u64,
@@ -500,8 +517,16 @@ pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpO
                     _ => return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED"),
                 };
                 let remaining = fleet_deadline.saturating_duration_since(Instant::now());
-                let report =
-                    collect_remote_ip(&host, &opts, opts.host_timeout.min(remaining)).await;
+                let report = if host.local {
+                    collect_local_ip(&host.id)
+                        .await
+                        .results
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                } else {
+                    collect_remote_ip(&host, &opts, opts.host_timeout.min(remaining)).await
+                };
                 drop(permit);
                 report
             }),
@@ -539,6 +564,18 @@ mod tests {
             parse_deadline_ms(Some("999999"), HOST_TIMEOUT),
             HOST_TIMEOUT
         );
+    }
+
+    #[tokio::test]
+    async fn fleet_includes_local_host() {
+        let hosts = vec![HostConfig {
+            id: "seattle".to_string(),
+            ssh_alias: String::new(),
+            local: true,
+        }];
+        let out = collect_fleet_snapshot(&hosts, &RunnerOptions::default()).await;
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].id, "seattle");
     }
 
     #[test]

@@ -8,7 +8,7 @@ No background daemon, historical database, dashboard, health scoring, automatic 
 
 - **Standalone local snapshot**: `joons-check local --json` requires no configuration file.
 - **Parallel fleet collection**: queries up to 6 configured hosts concurrently over system OpenSSH with a 5.0s per-host deadline, 6.0s overall fleet budget, and 64 KiB per-host response limit. Deployments whose cold SSH connections take longer can raise both deadlines with `JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` (1000–120000 ms; invalid values fall back to the defaults).
-- **Read-only MCP server**: `joons-check serve` exposes exactly two read-only tools (`check.list`, `check.status`) over stdio with structured JSON output matching `schema/*.schema.json`.
+- **Read-only MCP server**: `joons-check serve` exposes three read-only tools (`check.list`, `check.status`, `check.ip`) over stdio with structured JSON output matching `schema/*.schema.json`.
 - **Zero-trust inventory boundary**: only aliases declared in the operator-owned TOML file can be queried; OpenSSH runs with `-n -T -x -a`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, and the fixed remote command `joons-check local --json`.
 
 ## Installation
@@ -57,13 +57,22 @@ Example `hosts.toml`:
 
 ```toml
 [[hosts]]
-id = "office"
-ssh_alias = "office-readonly"
+id = "seattle"
+local = true
 
 [[hosts]]
-id = "lab"
-ssh_alias = "lab-readonly"
+id = "shanghai"
+ssh_alias = "joons-shanghai"
+
+[[hosts]]
+id = "office"
+ssh_alias = "office-readonly"
 ```
+
+`local = true` marks this machine itself: fleet status/IP include it
+under its id, so no separate local call is needed. Keep this inventory
+in sync with the gateway host registry plus search-only hosts such as
+Shanghai.
 
 Keep private SSH hostnames, accounts, and keys in your local `~/.ssh/config` and `~/.ssh/known_hosts`. Never commit real inventories or credentials.
 
@@ -144,5 +153,5 @@ MIT — see [LICENSE](LICENSE).
 
 ## IP check
 
-`check.ip` / `joons-check ip [alias|fleet] --json` measures the public IP (pure `curl` to api.ipify.org) and location from the DB-IP Lite MMDB database (CC BY 4.0, no key; IP geolocation by DB-IP). Place `dbip-city-lite.mmdb` next to the executable or set `JOONS_DBIP_MMDB`. Result includes country and a `china`/`global` zone label for choosing search.searxng_cn vs search.searxng_global.
+`check.ip` / `joons-check ip [alias|fleet] --json` measures the public IP (pure `curl` to api.ipify.org) and location from the DB-IP Lite MMDB database (CC BY 4.0, no key; IP geolocation by DB-IP). Place `dbip-city-lite.mmdb` next to the executable or set `JOONS_DBIP_MMDB`. Result includes country and a `china`/`global` zone label Route by measured exit zone, not physical location; the AI procedure is `search.guide` in joons-search.
 
