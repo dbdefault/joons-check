@@ -290,26 +290,32 @@ async fn fleet_handles_ok_partial_timeout_and_all_error_modes_in_order() {
         HostConfig {
             id: "office".into(),
             ssh_alias: "ok_alias".into(),
+            local: false,
         },
         HostConfig {
             id: "desk".into(),
             ssh_alias: "partial_alias".into(),
+            local: false,
         },
         HostConfig {
             id: "lab".into(),
             ssh_alias: "timeout_alias".into(),
+            local: false,
         },
         HostConfig {
             id: "badjson".into(),
             ssh_alias: "bad_json_alias".into(),
+            local: false,
         },
         HostConfig {
             id: "v2node".into(),
             ssh_alias: "schema_v2_alias".into(),
+            local: false,
         },
         HostConfig {
             id: "big".into(),
             ssh_alias: "oversize_alias".into(),
+            local: false,
         },
     ];
 
@@ -352,6 +358,7 @@ async fn fleet_handles_ok_partial_timeout_and_all_error_modes_in_order() {
         &HostConfig {
             id: "hk".into(),
             ssh_alias: "hostkey_alias".into(),
+            local: false,
         },
         &opts,
     )
@@ -365,6 +372,7 @@ async fn fleet_handles_ok_partial_timeout_and_all_error_modes_in_order() {
         &HostConfig {
             id: "dn".into(),
             ssh_alias: "denied_alias".into(),
+            local: false,
         },
         &opts,
     )
@@ -378,6 +386,7 @@ async fn fleet_handles_ok_partial_timeout_and_all_error_modes_in_order() {
         &HostConfig {
             id: "ms".into(),
             ssh_alias: "missing_alias".into(),
+            local: false,
         },
         &opts,
     )
@@ -391,6 +400,7 @@ async fn fleet_handles_ok_partial_timeout_and_all_error_modes_in_order() {
         &HostConfig {
             id: "tr".into(),
             ssh_alias: "transport_alias".into(),
+            local: false,
         },
         &opts,
     )
@@ -420,10 +430,12 @@ async fn fleet_marks_skipped_hosts_budget_exhausted() {
         HostConfig {
             id: "slow1".into(),
             ssh_alias: "timeout_alias".into(),
+            local: false,
         },
         HostConfig {
             id: "queued2".into(),
             ssh_alias: "ok_alias".into(),
+            local: false,
         },
     ];
 

@@ -18,7 +18,13 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct HostConfig {
     pub id: String,
+    /// SSH alias for remote hosts; empty only when `local = true`.
+    #[serde(default)]
     pub ssh_alias: String,
+    /// This machine itself (e.g. the Seattle gateway host). Fleet
+    /// collection includes it instead of requiring a separate local call.
+    #[serde(default)]
+    pub local: bool,
 }
 
 fn is_valid_ssh_alias(alias: &str) -> bool {
@@ -57,6 +63,15 @@ impl Config {
                     "duplicate host id '{}'",
                     host.id
                 )));
+            }
+            if host.local {
+                if !host.ssh_alias.is_empty() && !is_valid_ssh_alias(&host.ssh_alias) {
+                    return Err(CheckError::Config(format!(
+                        "invalid ssh_alias '{}' for host '{}'",
+                        host.ssh_alias, host.id
+                    )));
+                }
+                continue;
             }
             if !is_valid_ssh_alias(&host.ssh_alias) {
                 return Err(CheckError::Config(format!(
@@ -127,4 +142,24 @@ pub fn load_config(explicit_path: Option<&Path>) -> Result<Config, CheckError> {
     }
 
     Ok(Config::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_host_needs_no_ssh_alias() {
+        let cfg = Config::from_toml_str(
+            "[[hosts]]\nid = \"seattle\"\nlocal = true\n\n[[hosts]]\nid = \"shanghai\"\nssh_alias = \"joons-shanghai\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.host_ids(), vec!["seattle", "shanghai"]);
+        assert!(cfg.hosts[0].local);
+    }
+
+    #[test]
+    fn remote_host_still_needs_valid_alias() {
+        assert!(Config::from_toml_str("[[hosts]]\nid = \"x\"\n").is_err());
+    }
 }
