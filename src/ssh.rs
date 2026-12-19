@@ -33,14 +33,30 @@ pub struct RunnerOptions {
     pub max_response_bytes: usize,
 }
 
+/// Operator override for a millisecond deadline, e.g.
+/// `JOONS_CHECK_HOST_TIMEOUT_MS=20000`. Cold SSH connections to far hosts can
+/// take longer than the default deadline, so the deployment that owns the
+/// hosts may raise it without a code change. Invalid or out-of-range values
+/// fall back to the default.
+fn env_deadline(name: &str, default: Duration) -> Duration {
+    parse_deadline_ms(std::env::var(name).ok().as_deref(), default)
+}
+
+fn parse_deadline_ms(value: Option<&str>, default: Duration) -> Duration {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(ms) if (1_000..=120_000).contains(&ms) => Duration::from_millis(ms),
+        _ => default,
+    }
+}
+
 impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
             ssh_program: OsString::from("ssh"),
             use_openssh_flags: true,
             max_concurrency: MAX_CONCURRENCY,
-            host_timeout: HOST_TIMEOUT,
-            fleet_budget: FLEET_BUDGET,
+            host_timeout: env_deadline("JOONS_CHECK_HOST_TIMEOUT_MS", HOST_TIMEOUT),
+            fleet_budget: env_deadline("JOONS_CHECK_FLEET_BUDGET_MS", FLEET_BUDGET),
             max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
@@ -67,8 +83,14 @@ fn build_ssh_command_for(opts: &RunnerOptions, ssh_alias: &str, remote_command: 
             "-o",
             "ControlPath=~/.ssh/joons-check-%r@%h:%p",
             "-o",
-            "ControlPersist=60",
+            "ControlPersist=600",
         ]);
+        // ConnectTimeout follows the host deadline so a raised deadline is
+        // not cut short while the cold connection is still being opened.
+        let connect_timeout = format!(
+            "ConnectTimeout={}",
+            opts.host_timeout.as_secs().clamp(4, 30)
+        );
         cmd.args([
             "-n",
             "-T",
@@ -81,7 +103,7 @@ fn build_ssh_command_for(opts: &RunnerOptions, ssh_alias: &str, remote_command: 
             "-o",
             "ClearAllForwardings=yes",
             "-o",
-            "ConnectTimeout=4",
+            connect_timeout.as_str(),
             "--",
             ssh_alias,
             remote_command,
@@ -502,6 +524,22 @@ pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadline_override_parsing() {
+        assert_eq!(
+            parse_deadline_ms(Some("20000"), HOST_TIMEOUT),
+            Duration::from_millis(20_000)
+        );
+        assert_eq!(parse_deadline_ms(None, HOST_TIMEOUT), HOST_TIMEOUT);
+        assert_eq!(parse_deadline_ms(Some(""), HOST_TIMEOUT), HOST_TIMEOUT);
+        assert_eq!(parse_deadline_ms(Some("abc"), HOST_TIMEOUT), HOST_TIMEOUT);
+        assert_eq!(parse_deadline_ms(Some("10"), HOST_TIMEOUT), HOST_TIMEOUT);
+        assert_eq!(
+            parse_deadline_ms(Some("999999"), HOST_TIMEOUT),
+            HOST_TIMEOUT
+        );
+    }
 
     #[test]
     fn classify_exit_codes_without_locale_guessing() {
