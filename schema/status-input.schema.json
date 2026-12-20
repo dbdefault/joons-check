@@ -41,5 +41,21 @@
       ],
       "additionalProperties": false
     }
-  ]
+  ],
+  "properties": {
+    "scope": {
+      "type": "string",
+      "enum": [
+        "local",
+        "host",
+        "fleet"
+      ],
+      "description": "Target scope: 'local' (default), 'host' (requires id), or 'fleet' (all configured hosts)."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+      "description": "Configured host id (required when scope is 'host'; omit for 'local' or 'fleet')."
+    }
+  }
 }
