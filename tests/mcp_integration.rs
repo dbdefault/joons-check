@@ -29,10 +29,11 @@ async fn isolated_probe_ignores_inventory_and_external_ip() {
             .call_tool(CallToolRequestParams::new(tool))
             .await
             .unwrap();
-        assert_eq!(
-            reply.structured_content.unwrap(),
-            serde_json::from_str::<Value>(expected).unwrap()
-        );
+        let mut expected_val = serde_json::from_str::<Value>(expected).unwrap();
+        if tool == "check.status" {
+            expected_val["results"][0]["build_commit"] = json!(joons_check::BUILD_COMMIT);
+        }
+        assert_eq!(reply.structured_content.unwrap(), expected_val);
     }
     let fleet = CallToolRequestParams::new("check.ip")
         .with_arguments(Map::from_iter([("scope".into(), json!("fleet"))]));
