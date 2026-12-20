@@ -46,7 +46,7 @@ class Contracts(unittest.TestCase):
         module = load('module')
         validate('module', module)
         self.assertEqual(module['repository'].split('/')[1], module['executable'])
-        self.assertEqual(sorted(t['id'] for t in module['tools']), ['check.list', 'check.status'])
+        self.assertEqual(sorted(t['id'] for t in module['tools']), ['check.ip', 'check.list', 'check.status'])
         for change in [dict(args=['run']), dict(product='Other'), dict(executable='../demo')]:
             with self.assertRaises(ValidationError):
                 validate('module', module | change)

@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 
 use crate::collector::collect_local_snapshot;
 use crate::config::load_config;
-use crate::ip::collect_local_ip;
-use crate::schema::{ListInput, ListOutput, ResolvedStatusRequest, StatusInput};
+use crate::ip::{IpOutput, IpReport, collect_local_ip};
+use crate::schema::{ListInput, ListOutput, ResolvedStatusRequest, Scope, StatusInput};
 use crate::ssh::{
     RunnerOptions, collect_fleet_ip, collect_fleet_snapshot, collect_host_ip, collect_host_snapshot,
 };
@@ -103,6 +103,26 @@ impl ServerHandler for CheckServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args_value = Value::Object(request.arguments.unwrap_or_default());
+        if std::env::var("JOONS_CONTRACT_PROBE").as_deref() == Ok("1") {
+            if args_value != serde_json::json!({}) {
+                return Err(ErrorData::invalid_params(
+                    "expected empty probe input",
+                    None,
+                ));
+            }
+            let value: Value = match request.name.as_ref() {
+                "check.list" => serde_json::from_str(include_str!("../fixtures/list.json")),
+                "check.status" => serde_json::from_str(include_str!("../fixtures/local.json")),
+                "check.ip" => serde_json::to_value(IpOutput::new(
+                    Scope::Local,
+                    0,
+                    vec![IpReport::error("local", 0, "isolated contract probe")],
+                )),
+                _ => return Err(ErrorData::invalid_params("unknown check tool", None)),
+            }
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            return Ok(CallToolResult::structured(value).into());
+        }
 
         // Parser errors can include private file paths and entire TOML lines.
         let inventory = || {

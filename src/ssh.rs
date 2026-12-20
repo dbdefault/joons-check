@@ -483,7 +483,12 @@ pub async fn collect_remote_ip(
 pub async fn collect_host_ip(host: &HostConfig, opts: &RunnerOptions) -> IpOutput {
     let started = Instant::now();
     let report = if host.local {
-        collect_local_ip(&host.id).await.results.into_iter().next().unwrap()
+        collect_local_ip(&host.id)
+            .await
+            .results
+            .into_iter()
+            .next()
+            .unwrap()
     } else {
         collect_remote_ip(host, opts, opts.host_timeout).await
     };

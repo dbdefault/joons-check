@@ -8,6 +8,8 @@ No background daemon, historical database, dashboard, health scoring, automatic 
 
 ## Features
 
+For isolated Release checks only, `JOONS_CONTRACT_PROBE=1` makes `serve` accept only `{}`. List and status use bundled examples; IP returns an explicit unavailable report. No inventory, SSH, public IP lookup or host measurement is used. Do not enable this in production.
+
 - **Standalone local snapshot**: `joons-check local --json` requires no configuration file.
 - **Parallel fleet collection**: queries up to 6 configured hosts concurrently over system OpenSSH with a 5.0s per-host deadline, 6.0s overall fleet budget, and 64 KiB per-host response limit. Deployments whose cold SSH connections take longer can raise both deadlines with `JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` (1000–120000 ms; invalid values fall back to the defaults).
 - **Read-only MCP server**: `joons-check serve` exposes three read-only tools (`check.list`, `check.status`, `check.ip`) over stdio with structured JSON output matching `schema/*.schema.json`.
