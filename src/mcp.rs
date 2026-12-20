@@ -112,7 +112,13 @@ impl ServerHandler for CheckServer {
             }
             let value: Value = match request.name.as_ref() {
                 "check.list" => serde_json::from_str(include_str!("../fixtures/list.json")),
-                "check.status" => serde_json::from_str(include_str!("../fixtures/local.json")),
+                "check.status" => serde_json::from_str::<Value>(include_str!("../fixtures/local.json"))
+                    .map(|mut v| {
+                        if let Some(first) = v.get_mut("results").and_then(|r| r.get_mut(0)) {
+                            first["build_commit"] = Value::String(crate::BUILD_COMMIT.to_string());
+                        }
+                        v
+                    }),
                 "check.ip" => serde_json::to_value(IpOutput::new(
                     Scope::Local,
                     0,
