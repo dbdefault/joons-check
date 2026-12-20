@@ -1,5 +1,7 @@
 # JOONS 3.0 · JOONS Check 261218
 
+[Maintainer guide and quick recovery](MAINTENANCE.md) — start here for scope, configuration, diagnosis, and safe verification.
+
 An on-demand, read-only Windows and Linux host snapshot module for AI clients and operators. Built in Rust (edition 2024) under the MIT license, JOONS Check collects CPU, memory, fixed-disk, and uptime counters locally via `sysinfo` and across configured hosts in parallel over system OpenSSH.
 
 No background daemon, historical database, dashboard, health scoring, automatic remediation, or arbitrary remote command execution. JOONS Check reports verified measurements; judgment stays with the operator or AI client.
@@ -153,5 +155,5 @@ MIT — see [LICENSE](LICENSE).
 
 ## IP check
 
-`check.ip` / `joons-check ip [alias|fleet] --json` measures the public IP (pure `curl` to api.ipify.org) and location from the DB-IP Lite MMDB database (CC BY 4.0, no key; IP geolocation by DB-IP). Place `dbip-city-lite.mmdb` next to the executable or set `JOONS_DBIP_MMDB`. Result includes country and a `china`/`global` zone label Route by measured exit zone, not physical location; the AI procedure is `search.guide` in joons-search.
+`check.ip` / `joons-check ip [alias|fleet] --json` measures the public IP (pure `curl` to icanhazip.com) and location from the DB-IP Lite MMDB database (CC BY 4.0, no key; IP geolocation by DB-IP). Place `dbip-city-lite.mmdb` next to the executable or set `JOONS_DBIP_MMDB`. Result includes country and a `china`/`global` zone label. Route by measured exit zone, not physical location; the AI procedure is `search.guide` in joons-search.
 
