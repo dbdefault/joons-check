@@ -12,6 +12,42 @@ use tempfile::TempDir;
 use tokio::process::Command;
 
 #[tokio::test]
+async fn isolated_probe_ignores_inventory_and_external_ip() {
+    let tmp = TempDir::new().unwrap();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("joons-check"));
+    cmd.arg("--config")
+        .arg(tmp.path().join("missing.toml"))
+        .arg("serve")
+        .env("JOONS_CONTRACT_PROBE", "1")
+        .kill_on_drop(true);
+    let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+    for (tool, expected) in [
+        ("check.list", include_str!("../fixtures/list.json")),
+        ("check.status", include_str!("../fixtures/local.json")),
+    ] {
+        let reply = client
+            .call_tool(CallToolRequestParams::new(tool))
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.structured_content.unwrap(),
+            serde_json::from_str::<Value>(expected).unwrap()
+        );
+    }
+    let fleet = CallToolRequestParams::new("check.ip")
+        .with_arguments(Map::from_iter([("scope".into(), json!("fleet"))]));
+    assert!(client.call_tool(fleet).await.is_err());
+    let ip = client
+        .call_tool(CallToolRequestParams::new("check.ip"))
+        .await
+        .unwrap();
+    let data = ip.structured_content.unwrap();
+    assert_eq!(data["results"][0]["error"], "isolated contract probe");
+    assert!(data["results"][0]["public_ip"].is_null());
+    let _ = client.cancel().await;
+}
+
+#[tokio::test]
 async fn mcp_stdio_exposes_exact_three_read_only_tools_and_valid_schemas() {
     let tmp = TempDir::new().unwrap();
     let cfg_path = tmp.path().join("hosts.toml");
@@ -112,6 +148,13 @@ ssh_alias = "lab-readonly"
             .as_ref()
             .map(|m| Value::Object(m.as_ref().clone())),
         Some(status_out_schema)
+    );
+
+    let ip_tool = tools.iter().find(|t| t.name == "check.ip").unwrap();
+    assert_eq!(ip_tool.input_schema, status_tool.input_schema);
+    assert_eq!(
+        ip_tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+        Some(true)
     );
 
     // 2. Call check.list
