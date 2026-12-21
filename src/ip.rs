@@ -38,6 +38,8 @@ pub struct IpReport {
     pub source: String,
     pub attribution: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_epoch_s: Option<u64>,
 }
 
 impl IpReport {
@@ -57,6 +59,10 @@ impl IpReport {
             source: "dbip-city-lite".to_string(),
             attribution: ATTRIBUTION.to_string(),
             error: Some(error.into()),
+            observed_at_epoch_s: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs()),
         }
     }
 }
