@@ -74,7 +74,7 @@ impl CheckServer {
 
         let mut ip_tool = Tool::new(
             "check.ip",
-            "Measure public IP, country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts (fleet includes the local host). Use before choosing search.searxng_cn vs search.searxng_global.",
+            "Measure public IPv4 (curl -4), country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts (fleet includes the local host). Use before choosing search.searxng_cn vs search.searxng_global.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         ip_tool.annotations = Some(read_only_annotations());
