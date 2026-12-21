@@ -7,8 +7,9 @@
 //! derived only from the database country code.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +161,36 @@ async fn public_ip() -> Result<IpAddr, String> {
         .map_err(|_| format!("echo service returned non-IP: {text}"))
 }
 
+type CachedMmdb = (
+    PathBuf,
+    u64,
+    Option<SystemTime>,
+    Arc<maxminddb::Reader<Vec<u8>>>,
+);
+
+fn cached_mmdb_reader(
+    path: &Path,
+) -> Result<Arc<maxminddb::Reader<Vec<u8>>>, maxminddb::MaxMindDbError> {
+    static CACHE: OnceLock<Mutex<Option<CachedMmdb>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = meta.and_then(|m| m.modified().ok());
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cp, cl, cm, reader)) = guard.as_ref()
+        && cp == path
+        && *cl == len
+        && *cm == modified
+    {
+        return Ok(Arc::clone(reader));
+    }
+    let reader = Arc::new(maxminddb::Reader::open_readfile(path)?);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((path.to_path_buf(), len, modified, Arc::clone(&reader)));
+    }
+    Ok(reader)
+}
+
 pub async fn collect_local_ip(id: &str) -> IpOutput {
     let started = Instant::now();
     let report = match public_ip().await {
@@ -176,7 +207,7 @@ pub async fn collect_local_ip(id: &str) -> IpOutput {
                         "DB-IP Lite MMDB not installed; download dbip-city-lite MMDB (CC BY 4.0) and set JOONS_DBIP_MMDB".to_string(),
                     );
                 }
-                Some(path) => match maxminddb::Reader::open_readfile(&path) {
+                Some(path) => match cached_mmdb_reader(&path) {
                     Err(e) => {
                         report.state = "partial".to_string();
                         report.error = Some(format!("MMDB open failed: {e}"));
