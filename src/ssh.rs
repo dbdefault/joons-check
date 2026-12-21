@@ -463,7 +463,11 @@ pub async fn collect_remote_ip(
                 return IpReport::error(&host.id, elapsed_ms, code.as_str());
             }
             match serde_json::from_slice::<IpOutput>(&stdout_bytes) {
-                Ok(env) if env.scope == Scope::Local && env.results.len() == 1 => {
+                Ok(env)
+                    if env.schema_version == SCHEMA_VERSION
+                        && env.scope == Scope::Local
+                        && env.results.len() == 1 =>
+                {
                     let mut report = env.results.into_iter().next().unwrap();
                     report.id = host.id.clone();
                     report.elapsed_ms = elapsed_ms;
