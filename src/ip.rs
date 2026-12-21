@@ -154,6 +154,7 @@ async fn public_ip() -> Result<IpAddr, String> {
         Duration::from_secs(5),
         tokio::process::Command::new("curl")
             .args(["-4", "-fsS", "--max-time", "4", ECHO_URL])
+            .kill_on_drop(true)
             .output(),
     )
     .await
