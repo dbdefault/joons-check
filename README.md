@@ -159,3 +159,5 @@ MIT — see [LICENSE](LICENSE).
 
 `check.ip` / `joons-check ip [alias|fleet] --json` measures the public IP (pure `curl` to icanhazip.com) and location from the DB-IP Lite MMDB database (CC BY 4.0, no key; IP geolocation by DB-IP). Place `dbip-city-lite.mmdb` next to the executable or set `JOONS_DBIP_MMDB`. Result includes country and a `china`/`global` zone label. Route by measured exit zone, not physical location; the AI procedure is `search.guide` in joons-search.
 
+
+The default `joons-check ip --json` remains compatible with strict v1 SSH peers. Use `joons-check ip --json --with-observed-at` or the MCP `check.ip` tool for available observation timestamps. Rows from an older peer may have no observation time; missing times are not inferred.
