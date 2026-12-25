@@ -49,7 +49,7 @@ fn current_platform() -> Option<Platform> {
     }
 }
 
-fn format_utc_now() -> Option<String> {
+pub(crate) fn format_utc_now() -> Option<String> {
     let now = OffsetDateTime::now_utc();
     let truncated = now.replace_nanosecond(0).ok()?;
     truncated.format(&Rfc3339).ok()
