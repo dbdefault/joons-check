@@ -113,8 +113,14 @@ fn print_status_human(output: &StatusOutput) {
             .map(|c| c.as_str().to_string())
             .unwrap_or_else(|| "-".to_string());
         println!(
-            "  {}  state={}  elapsed={}ms  cpu={}  mem_avail={}  error={}",
-            row.id, state, row.elapsed_ms, cpu, mem, err
+            "  {}  state={}  elapsed={}ms  cpu={}  mem_avail={}  error={} phase={}",
+            row.id,
+            state,
+            row.elapsed_ms,
+            cpu,
+            mem,
+            err,
+            row.failure_phase.unwrap_or("-")
         );
     }
 }

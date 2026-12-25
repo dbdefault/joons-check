@@ -75,6 +75,9 @@ fn build_ssh_command_for(opts: &RunnerOptions, ssh_alias: &str, remote_command: 
         .kill_on_drop(true);
 
     if opts.use_openssh_flags {
+        if remote_command == FIXED_REMOTE_COMMAND {
+            cmd.arg("-v");
+        }
         // SSH connection reuse: ControlMaster is not supported by Windows OpenSSH,
         // so enable it only on Unix. Failure falls back to a plain connection.
         #[cfg(not(windows))]
@@ -224,6 +227,47 @@ fn parse_and_validate_remote_response(
     report
 }
 
+fn ssh_phase(errors: &[u8], has_output: bool) -> &'static str {
+    if has_output {
+        return "RESPONSE_STARTED";
+    }
+    let mut phase = "UNKNOWN";
+    for line in String::from_utf8_lossy(errors).lines() {
+        let s = line.to_ascii_lowercase();
+        if s.contains("could not resolve hostname") {
+            return "NAME_RESOLUTION";
+        }
+        if s.contains("connection refused")
+            || s.contains("no route to host")
+            || s.contains("network is unreachable")
+            || s.contains("connect to host") && s.contains("timed out")
+        {
+            return "SSH_CONNECT";
+        }
+        if s.contains("debug1: connecting to ") {
+            phase = "SSH_CONNECT";
+        }
+        if s.contains("debug1: connection established") || s.contains("banner exchange") {
+            phase = "SSH_HANDSHAKE";
+        }
+        if s.contains("debug1: authentications that can continue")
+            || s.contains("debug1: offering public key")
+        {
+            phase = "SSH_AUTH";
+        }
+        if s.contains("authenticated to ") || s.contains("debug1: auto-mux: trying existing master")
+        {
+            phase = "SESSION_SETUP";
+        }
+        if s.contains("debug1: sending command:")
+            || s.contains("mux_client_request_session: master session id")
+        {
+            phase = "REMOTE_COMMAND";
+        }
+    }
+    phase
+}
+
 /// Queries one remote host over OpenSSH within the given deadline.
 pub async fn collect_remote_host(
     host: &HostConfig,
@@ -249,14 +293,18 @@ pub async fn collect_remote_host(
     let mut stderr = child.stderr.take().expect("stderr piped");
 
     let max_bytes = opts.max_response_bytes;
+    // Retain partial buffers across cancellation. Never log SSH diagnostics.
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
     let work = async {
-        let out_fut = read_bounded(&mut stdout, max_bytes);
-        let err_fut = read_bounded(&mut stderr, MAX_STDERR_BYTES);
-        let (out_res, err_res) = tokio::join!(out_fut, err_fut);
-
-        let (stdout_bytes, stdout_exceeded) = out_res?;
-        let (stderr_bytes, _) = err_res?;
-
+        let mut out = (&mut stdout).take((max_bytes + 1) as u64);
+        let mut err = (&mut stderr).take(65536);
+        let (out_res, err_res) =
+            tokio::join!(out.read_to_end(&mut out_buf), err.read_to_end(&mut err_buf));
+        let stdout_exceeded = out_res? > max_bytes;
+        err_res?;
+        let stdout_bytes = out_buf.clone();
+        let stderr_bytes = err_buf.clone();
         if stdout_exceeded {
             let _ = child.start_kill();
             let _ = child.wait().await;
@@ -271,7 +319,11 @@ pub async fn collect_remote_host(
         Err(_) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            HostReport::timeout(&host.id, started.elapsed().as_millis() as u64)
+            {
+                let mut r = HostReport::timeout(&host.id, started.elapsed().as_millis() as u64);
+                r.failure_phase = Some(ssh_phase(&err_buf, !out_buf.is_empty()));
+                r
+            }
         }
         Ok(Err(e)) => {
             let _ = child.start_kill();
@@ -294,14 +346,28 @@ pub async fn collect_remote_host(
                 parse_and_validate_remote_response(&host.id, elapsed_ms, &stdout_bytes)
             } else {
                 let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-                let code = classify_nonzero_exit(status.code(), &stderr_text);
+                let safe_lines = stderr_text
+                    .lines()
+                    .filter(|s| !s.starts_with("debug"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let code = classify_nonzero_exit(status.code(), &safe_lines);
                 tracing::debug!(
                     host = %host.id,
                     exit_code = ?status.code(),
                     error_code = code.as_str(),
                     "remote ssh command failed"
                 );
-                HostReport::error(&host.id, elapsed_ms, code)
+                {
+                    let mut r = HostReport::error(&host.id, elapsed_ms, code);
+                    r.failure_phase = Some(match code {
+                        HostErrorCode::AccessDenied => "SSH_AUTH",
+                        HostErrorCode::HostKeyRejected => "HOST_KEY",
+                        HostErrorCode::CollectorMissing => "REMOTE_COMMAND",
+                        _ => ssh_phase(&stderr_bytes, !stdout_bytes.is_empty()),
+                    });
+                    r
+                }
             }
         }
         Ok(Ok((None, _, _, false))) => HostReport::error(

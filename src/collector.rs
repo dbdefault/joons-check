@@ -176,6 +176,7 @@ pub async fn collect_local_report() -> HostReport {
     };
 
     HostReport {
+        failure_phase: None,
         id: "local".to_string(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         state,

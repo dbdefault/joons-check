@@ -176,9 +176,19 @@ impl ServerHandler for CheckServer {
                     }
                 };
 
+                let phases:Vec<_>=output.results.iter().filter_map(|r|{
+ let phase=r.failure_phase?;
+ Some(serde_json::json!({"id":r.id,"elapsed_ms":r.elapsed_ms,"phase":phase,"error_code":r.error_code}))
+ }).collect();
                 let value = serde_json::to_value(output)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-                Ok(CallToolResult::structured(value).into())
+                let mut result = CallToolResult::structured(value);
+                if !phases.is_empty() {
+                    result.content.push(rmcp::model::ContentBlock::text(
+                        serde_json::json!({"failure_phases":phases}).to_string(),
+                    ));
+                }
+                Ok(result.into())
             }
             "check.ip" => {
                 let input: StatusInput = serde_json::from_value(args_value).map_err(|e| {

@@ -144,6 +144,10 @@ pub struct DiskInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HostReport {
+    /// Local-only evidence. Do not change the host wire schema.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub failure_phase: Option<&'static str>,
     pub id: String,
     pub elapsed_ms: u64,
     pub state: HostState,
@@ -177,6 +181,7 @@ impl HostReport {
             uptime_seconds: None,
             disks: None,
             error_code: Some(HostErrorCode::DeadlineExceeded),
+            failure_phase: Some("UNKNOWN"),
         }
     }
 
@@ -203,6 +208,11 @@ impl HostReport {
             uptime_seconds: None,
             disks: None,
             error_code: Some(error_code),
+            failure_phase: if error_code == HostErrorCode::BudgetExhausted {
+                Some("FLEET_QUEUE")
+            } else {
+                None
+            },
         }
     }
 

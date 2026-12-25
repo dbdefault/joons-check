@@ -161,3 +161,15 @@ MIT — see [LICENSE](LICENSE).
 
 
 The default `joons-check ip --json` remains compatible with strict v1 SSH peers. Use `joons-check ip --json --with-observed-at` or the MCP `check.ip` tool for available observation timestamps. Rows from an older peer may have no observation time; missing times are not inferred.
+
+### Status failure diagnostics
+
+The human CLI and a supplemental MCP text block report the last SSH
+milestone observed on a failed check.status call. The strict structured
+status response and the remote JSON contract are unchanged. The diagnostic
+block contains failure_phases with only alias, elapsed_ms, phase and error_code.
+SSH_CONNECT, SSH_HANDSHAKE, SSH_AUTH, SESSION_SETUP, REMOTE_COMMAND and
+RESPONSE_STARTED are progress observations, not proof that a host is offline.
+NAME_RESOLUTION and HOST_KEY identify explicit failures. FLEET_QUEUE means
+no slot was available before the budget expired. UNKNOWN preserves ambiguity.
+Never persist raw SSH diagnostic output.

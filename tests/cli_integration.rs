@@ -227,6 +227,10 @@ EOF
 EOF
     exit 0
     ;;
+  connect_wait) echo "debug1: Connecting to example" >&2; exec sleep 3 ;;
+  auth_wait) echo "debug1: Authentications that can continue: publickey" >&2; exec sleep 3 ;;
+  exec_wait) echo "debug1: Sending command: example" >&2; exec sleep 3 ;;
+  read_wait) printf "{" ; exec sleep 3 ;;
   timeout_alias)
     sleep 3
     exit 0
@@ -447,4 +451,38 @@ async fn fleet_marks_skipped_hosts_budget_exhausted() {
         snap.results[1].error_code,
         Some(HostErrorCode::BudgetExhausted)
     );
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn timeout_progress_survives_cancellation() {
+    let tmp = TempDir::new().unwrap();
+    let mock = create_mock_ssh(tmp.path());
+    let opts = RunnerOptions {
+        ssh_program: mock.into_os_string(),
+        use_openssh_flags: false,
+        ..Default::default()
+    };
+    for (alias, expected) in [
+        ("connect_wait", "SSH_CONNECT"),
+        ("auth_wait", "SSH_AUTH"),
+        ("exec_wait", "REMOTE_COMMAND"),
+        ("read_wait", "RESPONSE_STARTED"),
+        ("timeout_alias", "UNKNOWN"),
+    ] {
+        let host = HostConfig {
+            id: "probe".into(),
+            ssh_alias: alias.into(),
+            local: false,
+        };
+        let report =
+            joons_check::ssh::collect_remote_host(&host, &opts, Duration::from_millis(170)).await;
+        assert_eq!(report.failure_phase, Some(expected));
+        assert_eq!(report.error_code, Some(HostErrorCode::DeadlineExceeded));
+        assert!(report.validate().is_ok());
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("failure_phase")
+        );
+    }
 }
