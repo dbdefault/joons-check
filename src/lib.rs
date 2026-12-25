@@ -15,3 +15,4 @@ pub const MODULE: &str = "JOONS Check 261218";
 pub const REVISION: &str = "261218";
 pub const SCHEMA_VERSION: u32 = 1;
 pub const BUILD_COMMIT: &str = env!("JOONS_BUILD_COMMIT");
+mod history;

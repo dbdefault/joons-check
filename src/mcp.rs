@@ -188,6 +188,13 @@ impl ServerHandler for CheckServer {
                     {
                         history.insert(r.id.clone(), t.clone());
                     }
+                }
+                let durable = self
+                    .config_path
+                    .clone()
+                    .or_else(crate::config::default_config_path)
+                    .is_some_and(|p| crate::history::sync(&p, &mut history).is_ok());
+                for r in &output.results {
                     rows.push(serde_json::json!({"id":r.id,"last_success_at":history.get(&r.id)}));
                     if let Some(phase) = r.failure_phase {
                         phases.push(serde_json::json!({"id":r.id,"elapsed_ms":r.elapsed_ms,"phase":phase,"error_code":r.error_code}));
@@ -196,7 +203,7 @@ impl ServerHandler for CheckServer {
                 let value = serde_json::to_value(output)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 let mut result = CallToolResult::structured(value);
-                let info = serde_json::json!({"failure_phases":phases,"host_history":rows,"history_scope":"process"});
+                let info = serde_json::json!({"failure_phases":phases,"host_history":rows,"history_scope":if durable {"persistent"}else{"process"}});
                 result
                     .content
                     .push(rmcp::model::ContentBlock::text(info.to_string()));
