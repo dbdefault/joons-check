@@ -78,8 +78,13 @@ fn collect_fixed_disks() -> Vec<DiskInfo> {
             continue;
         }
         let mount = disk.mount_point().to_string_lossy().to_string();
-        let dev = disk.name().to_string_lossy().to_string();
-        let key = if dev.is_empty() { mount.clone() } else { dev };
+        #[cfg(windows)]
+        let key = mount.to_ascii_lowercase();
+        #[cfg(not(windows))]
+        let key = {
+            let dev = disk.name().to_string_lossy().to_string();
+            if dev.is_empty() { mount.clone() } else { dev }
+        };
         let avail = disk.available_space().min(total);
 
         match by_device.get(&key) {
@@ -171,6 +176,7 @@ pub async fn collect_local_report() -> HostReport {
     };
 
     HostReport {
+        failure_phase: None,
         id: "local".to_string(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         state,

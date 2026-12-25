@@ -7,7 +7,7 @@ use tracing_subscriber::EnvFilter;
 use joons_check::collector::collect_local_snapshot;
 use joons_check::config::load_config;
 use joons_check::error::CheckError;
-use joons_check::ip::collect_local_ip;
+use joons_check::ip::{IpOutput, collect_local_ip};
 use joons_check::mcp::serve_stdio;
 use joons_check::schema::{ListOutput, StatusOutput, is_valid_id};
 use joons_check::ssh::{
@@ -58,9 +58,12 @@ enum Command {
     Ip {
         /// Configured host alias; omit for local, use 'fleet' for all hosts.
         alias: Option<String>,
-        /// Output JSON.
+        /// Output JSON (the default keeps the stable v1 SSH peer shape).
         #[arg(long)]
         json: bool,
+        /// Include locally available observation times in JSON (not for legacy SSH peers).
+        #[arg(long, requires = "json")]
+        with_observed_at: bool,
     },
     /// Run the read-only MCP server over stdio.
     Serve,
@@ -110,10 +113,26 @@ fn print_status_human(output: &StatusOutput) {
             .map(|c| c.as_str().to_string())
             .unwrap_or_else(|| "-".to_string());
         println!(
-            "  {}  state={}  elapsed={}ms  cpu={}  mem_avail={}  error={}",
-            row.id, state, row.elapsed_ms, cpu, mem, err
+            "  {}  state={}  elapsed={}ms  cpu={}  mem_avail={}  error={} phase={}",
+            row.id,
+            state,
+            row.elapsed_ms,
+            cpu,
+            mem,
+            err,
+            row.failure_phase.unwrap_or("-")
         );
     }
+}
+
+// Older Check peers reject unknown fields when reading the default CLI JSON.
+fn ip_cli_json(mut output: IpOutput, with_observed_at: bool) -> serde_json::Result<String> {
+    if !with_observed_at {
+        for row in &mut output.results {
+            row.observed_at_epoch_s = None;
+        }
+    }
+    serde_json::to_string(&output)
 }
 
 async fn run(cli: Cli) -> Result<(), CheckError> {
@@ -188,7 +207,11 @@ async fn run(cli: Cli) -> Result<(), CheckError> {
                 print_status_human(&output);
             }
         }
-        Command::Ip { alias, json } => {
+        Command::Ip {
+            alias,
+            json,
+            with_observed_at,
+        } => {
             let output = match alias.as_deref() {
                 None | Some("local") => collect_local_ip("local").await,
                 Some("fleet") => {
@@ -211,7 +234,7 @@ async fn run(cli: Cli) -> Result<(), CheckError> {
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string(&output)
+                    ip_cli_json(output, with_observed_at)
                         .map_err(|e| CheckError::InvalidRequest(e.to_string()))?
                 );
             } else {
@@ -249,5 +272,36 @@ async fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod ip_wire_tests {
+    use super::ip_cli_json;
+    use joons_check::ip::IpOutput;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn legacy_peer_wire_is_unchanged_and_old_samples_remain_undated() {
+        let old = json!({
+            "schema_version": 1, "scope": "local", "elapsed_ms": 10,
+            "results": [{
+                "id":"local", "elapsed_ms":10, "state":"ok",
+                "public_ip":"192.0.2.1","country_code":"US","country_name":null,
+                "region":null,"city":null,"latitude":null,"longitude":null,"zone":"global",
+                "source":"dbip-city-lite","attribution":"fixture","error":null
+            }]
+        });
+        let mut new_reader: IpOutput = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(new_reader.results[0].observed_at_epoch_s, None);
+        assert_eq!(serde_json::to_value(&new_reader).unwrap(), old);
+        new_reader.results[0].observed_at_epoch_s = Some(1234);
+        let legacy_output: Value =
+            serde_json::from_str(&ip_cli_json(new_reader.clone(), false).unwrap()).unwrap();
+        assert_eq!(legacy_output, old);
+        let opt_in: Value =
+            serde_json::from_str(&ip_cli_json(new_reader.clone(), true).unwrap()).unwrap();
+        assert_eq!(opt_in["results"][0]["observed_at_epoch_s"], 1234);
+        assert_eq!(serde_json::to_value(new_reader).unwrap(), opt_in);
     }
 }

@@ -74,7 +74,7 @@ impl CheckServer {
 
         let mut ip_tool = Tool::new(
             "check.ip",
-            "Measure public IP, country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet includes the local host. Route search by measured exit zone, not physical location; procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
+            "Measure public IPv4 (curl -4), country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet includes the local host. Route search by measured exit zone, not physical location when choosing search.searxng_cn vs search.searxng_global; procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         ip_tool.annotations = Some(read_only_annotations());
@@ -112,13 +112,15 @@ impl ServerHandler for CheckServer {
             }
             let value: Value = match request.name.as_ref() {
                 "check.list" => serde_json::from_str(include_str!("../fixtures/list.json")),
-                "check.status" => serde_json::from_str::<Value>(include_str!("../fixtures/local.json"))
-                    .map(|mut v| {
-                        if let Some(first) = v.get_mut("results").and_then(|r| r.get_mut(0)) {
-                            first["build_commit"] = Value::String(crate::BUILD_COMMIT.to_string());
-                        }
-                        v
-                    }),
+                "check.status" => serde_json::from_str::<Value>(include_str!(
+                    "../fixtures/local.json"
+                ))
+                .map(|mut v| {
+                    if let Some(first) = v.get_mut("results").and_then(|r| r.get_mut(0)) {
+                        first["build_commit"] = Value::String(crate::BUILD_COMMIT.to_string());
+                    }
+                    v
+                }),
                 "check.ip" => serde_json::to_value(IpOutput::new(
                     Scope::Local,
                     0,
@@ -174,9 +176,19 @@ impl ServerHandler for CheckServer {
                     }
                 };
 
+                let phases:Vec<_>=output.results.iter().filter_map(|r|{
+ let phase=r.failure_phase?;
+ Some(serde_json::json!({"id":r.id,"elapsed_ms":r.elapsed_ms,"phase":phase,"error_code":r.error_code}))
+ }).collect();
                 let value = serde_json::to_value(output)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-                Ok(CallToolResult::structured(value).into())
+                let mut result = CallToolResult::structured(value);
+                if !phases.is_empty() {
+                    result.content.push(rmcp::model::ContentBlock::text(
+                        serde_json::json!({"failure_phases":phases}).to_string(),
+                    ));
+                }
+                Ok(result.into())
             }
             "check.ip" => {
                 let input: StatusInput = serde_json::from_value(args_value).map_err(|e| {
