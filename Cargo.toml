@@ -8,6 +8,7 @@ repository = "https://github.com/dbdefault/joons-check"
 description = "JOONS 3.0 read-only Windows and Linux host snapshot module"
 
 [dependencies]
+tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 maxminddb = "0.34.0"
 rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io", "macros", "schemars"] }
@@ -26,7 +27,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 assert_cmd = "2"
 insta = { version = "1", features = ["json"] }
 rmcp = { version = "=3.16.0", default-features = false, features = ["client", "server", "transport-io", "transport-child-process", "macros", "schemars"] }
-tempfile = "3"
 
 [profile.dev]
 debug = 0
