@@ -43,6 +43,7 @@ fn read_only_annotations() -> ToolAnnotations {
 
 #[derive(Clone)]
 pub struct CheckServer {
+    last_ok: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     config_path: Option<PathBuf>,
     runner_options: RunnerOptions,
 }
@@ -50,6 +51,7 @@ pub struct CheckServer {
 impl CheckServer {
     pub fn new(config_path: Option<PathBuf>, runner_options: RunnerOptions) -> Self {
         Self {
+            last_ok: Default::default(),
             config_path,
             runner_options,
         }
@@ -176,18 +178,28 @@ impl ServerHandler for CheckServer {
                     }
                 };
 
-                let phases:Vec<_>=output.results.iter().filter_map(|r|{
- let phase=r.failure_phase?;
- Some(serde_json::json!({"id":r.id,"elapsed_ms":r.elapsed_ms,"phase":phase,"error_code":r.error_code}))
- }).collect();
+                let now = crate::collector::format_utc_now();
+                let mut history = self.last_ok.lock().unwrap_or_else(|e| e.into_inner());
+                let mut rows = Vec::new();
+                let mut phases = Vec::new();
+                for r in &output.results {
+                    if r.state == crate::schema::HostState::Ok
+                        && let Some(t) = &now
+                    {
+                        history.insert(r.id.clone(), t.clone());
+                    }
+                    rows.push(serde_json::json!({"id":r.id,"last_success_at":history.get(&r.id)}));
+                    if let Some(phase) = r.failure_phase {
+                        phases.push(serde_json::json!({"id":r.id,"elapsed_ms":r.elapsed_ms,"phase":phase,"error_code":r.error_code}));
+                    }
+                }
                 let value = serde_json::to_value(output)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 let mut result = CallToolResult::structured(value);
-                if !phases.is_empty() {
-                    result.content.push(rmcp::model::ContentBlock::text(
-                        serde_json::json!({"failure_phases":phases}).to_string(),
-                    ));
-                }
+                let info = serde_json::json!({"failure_phases":phases,"host_history":rows,"history_scope":"process"});
+                result
+                    .content
+                    .push(rmcp::model::ContentBlock::text(info.to_string()));
                 Ok(result.into())
             }
             "check.ip" => {

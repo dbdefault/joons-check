@@ -173,3 +173,5 @@ RESPONSE_STARTED are progress observations, not proof that a host is offline.
 NAME_RESOLUTION and HOST_KEY identify explicit failures. FLEET_QUEUE means
 no slot was available before the budget expired. UNKNOWN preserves ambiguity.
 Never persist raw SSH diagnostic output.
+
+The supplemental check.status text also includes host_history with last_success_at in UTC per alias. Only fully healthy responses update it. Unseen hosts start with null. History resets when this collector process restarts.
