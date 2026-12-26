@@ -163,9 +163,14 @@ async fn public_ip() -> Result<IpAddr, String> {
     if !out.status.success() {
         return Err(format!("curl exited {}", out.status));
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    text.parse::<IpAddr>()
-        .map_err(|_| format!("echo service returned non-IP: {text}"))
+    parse_echo(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_echo(text: &str) -> Result<IpAddr, String> {
+    text.trim()
+        .parse::<std::net::Ipv4Addr>()
+        .map(IpAddr::V4)
+        .map_err(|_| "echo service returned invalid IPv4".to_owned())
 }
 
 type CachedMmdb = (
@@ -263,6 +268,16 @@ pub async fn collect_local_ip(id: &str) -> IpOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn echo_requires_ipv4() {
+        assert_eq!(
+            parse_echo("192.0.2.1\r\n").unwrap().to_string(),
+            "192.0.2.1"
+        );
+        for bad in ["::1", "::ffff:192.0.2.1", "invalid", ""] {
+            assert!(parse_echo(bad).is_err());
+        }
+    }
     #[test]
     fn zone_labels() {
         assert_eq!(zone_for(Some("CN")), "china");
