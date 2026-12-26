@@ -68,7 +68,7 @@ impl CheckServer {
 
         let mut status_tool = Tool::new(
             "check.status",
-            "Read local, named or fleet CPU, memory and disk counters. Fleet covers configured entries only, including this machine when marked local. Inspect results[].state for each host. A separate content block lists host_history[].last_success_at, which may predate a timeout. history_scope=process means persistence was not confirmed.",
+            "Read local, named or fleet CPU, memory and disk counters. Fleet covers configured entries only, including this machine when marked local. Inspect results[].state for each host. Host elapsed_ms measures collection, excluding the full client round trip. Disk counters do not establish disk health. A separate content block lists host_history[].last_success_at, which may predate a timeout. history_scope=process means persistence was not confirmed.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         status_tool.output_schema = Some(parse_schema_object(STATUS_OUTPUT_SCHEMA));

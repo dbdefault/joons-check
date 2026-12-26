@@ -303,16 +303,14 @@ pub async fn collect_remote_host(
             tokio::join!(out.read_to_end(&mut out_buf), err.read_to_end(&mut err_buf));
         let stdout_exceeded = out_res? > max_bytes;
         err_res?;
-        let stdout_bytes = out_buf.clone();
-        let stderr_bytes = err_buf.clone();
         if stdout_exceeded {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            return Ok::<_, std::io::Error>((None, stdout_bytes, stderr_bytes, true));
+            return Ok::<_, std::io::Error>(None);
         }
 
         let status = child.wait().await?;
-        Ok((Some(status), stdout_bytes, stderr_bytes, false))
+        Ok(Some(status))
     };
 
     match tokio::time::timeout(deadline, work).await {
@@ -335,17 +333,17 @@ pub async fn collect_remote_host(
                 HostErrorCode::TransportFailed,
             )
         }
-        Ok(Ok((_, _, _, true))) => HostReport::error(
+        Ok(Ok(None)) => HostReport::error(
             &host.id,
             started.elapsed().as_millis() as u64,
             HostErrorCode::OutputLimit,
         ),
-        Ok(Ok((Some(status), stdout_bytes, stderr_bytes, false))) => {
+        Ok(Ok(Some(status))) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if status.success() {
-                parse_and_validate_remote_response(&host.id, elapsed_ms, &stdout_bytes)
+                parse_and_validate_remote_response(&host.id, elapsed_ms, &out_buf)
             } else {
-                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                let stderr_text = String::from_utf8_lossy(&err_buf);
                 let safe_lines = stderr_text
                     .lines()
                     .filter(|s| !s.starts_with("debug"))
@@ -364,17 +362,12 @@ pub async fn collect_remote_host(
                         HostErrorCode::AccessDenied => "SSH_AUTH",
                         HostErrorCode::HostKeyRejected => "HOST_KEY",
                         HostErrorCode::CollectorMissing => "REMOTE_COMMAND",
-                        _ => ssh_phase(&stderr_bytes, !stdout_bytes.is_empty()),
+                        _ => ssh_phase(&err_buf, !out_buf.is_empty()),
                     });
                     r
                 }
             }
         }
-        Ok(Ok((None, _, _, false))) => HostReport::error(
-            &host.id,
-            started.elapsed().as_millis() as u64,
-            HostErrorCode::TransportFailed,
-        ),
     }
 }
 
