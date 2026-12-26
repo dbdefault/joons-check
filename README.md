@@ -115,6 +115,7 @@ Example MCP client configuration:
 | --- | --- | --- | --- |
 | `check.list` | Yes | [list-input.schema.json](schema/list-input.schema.json) | [list-output.schema.json](schema/list-output.schema.json) |
 | `check.status` | Yes | [status-input.schema.json](schema/status-input.schema.json) | [status-output.schema.json](schema/status-output.schema.json) |
+| `check.ip` | Yes | [status-input.schema.json](schema/status-input.schema.json) | Measured public egress IP and available geolocation for each selected host. See [IP check](#ip-check). |
 
 Example `check.status` arguments:
 - `{}` or `{"scope": "local"}` — local machine snapshot
