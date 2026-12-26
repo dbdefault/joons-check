@@ -18,6 +18,38 @@ fn bin_cmd() -> Command {
 }
 
 #[test]
+fn metric_presence_is_consistent_between_ok_and_partial() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/host.json")).unwrap();
+    let complete = &fixture["results"][0];
+    let metrics = [
+        "cpu_usage_percent",
+        "cpu_sample_ms",
+        "memory_total_bytes",
+        "memory_available_bytes",
+        "uptime_seconds",
+        "disks",
+    ];
+    for mask in 0..(1 << metrics.len()) {
+        let mut value = complete.clone();
+        for (idx, key) in metrics.iter().enumerate() {
+            if mask & (1 << idx) != 0 {
+                value[key] = serde_json::Value::Null;
+            }
+        }
+        let mut report: HostReport = serde_json::from_value(value).unwrap();
+        assert_eq!(report.validate().is_ok(), mask == 0, "ok {mask}");
+        report.state = HostState::Partial;
+        assert_eq!(
+            report.validate().unwrap_err(),
+            "partial state requires error_code METRIC_UNAVAILABLE"
+        );
+        report.error_code = Some(HostErrorCode::MetricUnavailable);
+        assert_eq!(report.validate().is_ok(), mask != 0, "partial {mask}");
+    }
+}
+
+#[test]
 fn cli_local_json_satisfies_contract_invariants() {
     let assert = bin_cmd().args(["local", "--json"]).assert().success();
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();

@@ -152,6 +152,20 @@ ssh_alias = "lab-readonly"
     );
 
     let ip_tool = tools.iter().find(|t| t.name == "check.ip").unwrap();
+    let ip_schema = ip_tool.output_schema.as_ref().expect("check.ip output");
+    assert_eq!(ip_schema["type"], "object");
+    assert_eq!(ip_schema["properties"]["results"]["type"], "array");
+    assert_eq!(
+        ip_tool.annotations.as_ref().and_then(|a| a.open_world_hint),
+        Some(true)
+    );
+    assert!(
+        status_tool
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("last successful")
+    );
     assert_eq!(ip_tool.input_schema, status_tool.input_schema);
     assert_eq!(
         ip_tool.annotations.as_ref().and_then(|a| a.read_only_hint),

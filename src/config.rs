@@ -46,6 +46,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<(), CheckError> {
         let mut seen = HashSet::with_capacity(self.hosts.len());
+        let mut has_local = false;
         for host in &self.hosts {
             if !is_valid_id(&host.id) {
                 return Err(CheckError::Config(format!(
@@ -65,6 +66,12 @@ impl Config {
                 )));
             }
             if host.local {
+                if has_local {
+                    return Err(CheckError::Config(
+                        "inventory accepts at most one local host".to_string(),
+                    ));
+                }
+                has_local = true;
                 if !host.ssh_alias.is_empty() && !is_valid_ssh_alias(&host.ssh_alias) {
                     return Err(CheckError::Config(format!(
                         "invalid ssh_alias '{}' for host '{}'",
@@ -147,6 +154,17 @@ pub fn load_config(explicit_path: Option<&Path>) -> Result<Config, CheckError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_most_one_inventory_entry_can_represent_this_machine() {
+        let remote = "[[hosts]]\nid='remote'\nssh_alias='remote'\n";
+        let first = "[[hosts]]\nid='first'\nlocal=true\n";
+        let second = "[[hosts]]\nid='second'\nlocal=true\n";
+        assert!(Config::from_toml_str(remote).is_ok());
+        assert!(Config::from_toml_str(&format!("{first}{remote}")).is_ok());
+        let err = Config::from_toml_str(&format!("{first}{remote}{second}")).unwrap_err();
+        assert!(err.to_string().contains("at most one local"));
+    }
 
     #[test]
     fn local_host_needs_no_ssh_alias() {

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
@@ -26,12 +26,22 @@ const STATUS_OUTPUT_SCHEMA: &str = include_str!("../schema/status-output.schema.
 
 fn parse_schema_object(raw: &str) -> Arc<Map<String, Value>> {
     let value: Value = serde_json::from_str(raw).expect("embedded schema must be valid JSON");
-    let map = value
-        .as_object()
-        .expect("embedded schema must be a JSON object")
-        .clone();
+    let Value::Object(map) = value else {
+        unreachable!("embedded schema must be a JSON object")
+    };
     Arc::new(map)
 }
+
+static IP_OUTPUT_SCHEMA: LazyLock<Arc<Map<String, Value>>> = LazyLock::new(|| {
+    let schema = schemars::generate::SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<IpOutput>();
+    let Value::Object(map) = schema.to_value() else {
+        unreachable!("IP output must be an object")
+    };
+    Arc::new(map)
+});
 
 fn read_only_annotations() -> ToolAnnotations {
     ToolAnnotations::new()
@@ -68,7 +78,7 @@ impl CheckServer {
 
         let mut status_tool = Tool::new(
             "check.status",
-            "Read local, named or fleet CPU, memory and disk counters. Fleet covers configured entries only, including this machine when marked local. Inspect results[].state for each host. Host elapsed_ms measures collection, excluding the full client round trip. Disk counters do not establish disk health. A separate content block lists host_history[].last_success_at, which may predate a timeout. history_scope=process means persistence was not confirmed.",
+            "Read local, named or fleet CPU, memory and disk counters. Fleet covers configured entries only, including this machine when marked local. Inspect results[].state for each host. Host elapsed_ms measures collection, excluding the full client round trip. Disk counters do not establish disk health. The collector can save last successful readings locally. A separate block lists host_history[].last_success_at, which may predate a timeout. history_scope=process means persistence was not confirmed.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         status_tool.output_schema = Some(parse_schema_object(STATUS_OUTPUT_SCHEMA));
@@ -76,10 +86,11 @@ impl CheckServer {
 
         let mut ip_tool = Tool::new(
             "check.ip",
-            "Measure public IPv4 (curl -4), country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet covers configured entries only, including this machine when marked local. Check results[].state before using an exit measurement. Even state=ok can have zone=unknown. Keep the IPv4 measurement and only select a regional search route for an explicit china or global zone. procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
+            "Contact an external IP echo service with curl -4 and report public IPv4, country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet covers configured entries only, including this machine when marked local. Check results[].state before using an exit measurement. Even state=ok can have zone=unknown. Keep the IPv4 measurement and only select a regional search route for an explicit china or global zone. procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
-        ip_tool.annotations = Some(read_only_annotations());
+        ip_tool.output_schema = Some(Arc::clone(&IP_OUTPUT_SCHEMA));
+        ip_tool.annotations = Some(read_only_annotations().open_world(true));
 
         vec![list_tool, status_tool, ip_tool]
     }

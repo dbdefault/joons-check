@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "args": ["serve"],
+  "contracts": [
+    {
+      "tool": "check.list",
+      "arguments": {},
+      "expected": {"schema_version": 1, "hosts": ["office", "lab", "desk", "remote"]}
+    },
+    {
+      "tool": "check.status",
+      "arguments": {},
+      "output_schema": {
+        "type": "object",
+        "required": ["schema_version", "scope", "results"],
+        "properties": {
+          "schema_version": {"const": 1},
+          "scope": {"const": "local"},
+          "results": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["id", "state", "build_commit"],
+              "properties": {"id": {"const": "local"}, "state": {"const": "ok"}, "build_commit": {"type": "string"}}
+            }
+          }
+        }
+      }
+    },
+    {
+      "tool": "check.ip",
+      "arguments": {},
+      "output_schema": {
+        "type": "object",
+        "required": ["schema_version", "scope", "results"],
+        "properties": {
+          "schema_version": {"const": 1},
+          "scope": {"const": "local"},
+          "results": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["id", "state", "public_ip", "zone", "error"],
+              "properties": {
+                "id": {"const": "local"},
+                "state": {"const": "error"},
+                "public_ip": {"type": "null"},
+                "zone": {"const": "unknown"},
+                "error": {"const": "isolated contract probe"}
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

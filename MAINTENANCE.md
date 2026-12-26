@@ -11,7 +11,7 @@
 
 [AGENTS.md](AGENTS.md) governs portability, private data and verification. [src/main.rs](src/main.rs) parses CLI commands; [src/mcp.rs](src/mcp.rs) `CheckServer` exposes MCP tools. [src/config.rs](src/config.rs) loads and validates inventory. [src/collector.rs](src/collector.rs) uses `sysinfo` for local snapshots; [src/ssh.rs](src/ssh.rs) `RunnerOptions`, `collect_host_snapshot`, and `collect_fleet_snapshot` bound remote work. [src/schema.rs](src/schema.rs) defines scope and validates reports; [schema/](schema/) and [fixtures/](fixtures/) are compatibility artifacts. [src/ip.rs](src/ip.rs) collects exit IP and DB-IP geolocation. [STANDARD.md](STANDARD.md), [module.json](module.json), and [tests/](tests/) supply additional contracts and coverage.
 
-This is an on-demand snapshot, not a daemon, historical monitor, score, remediation system or arbitrary remote shell. Remote commands are fixed: `joons-check local --json` for status and `joons-check ip --json` for IP. OpenSSH uses batch mode, strict known-host checking, no forwarding, and on non-Windows attempts connection reuse. Status fleet runs up to six in parallel, defaults to a 5-second host deadline, 6-second fleet budget, and 65,536-byte per-host response limit. Results retain inventory order. A `local = true` inventory entry participates under its configured ID; an unlisted local machine is not automatically added to fleet.
+This is an on-demand snapshot, not a daemon, historical monitor, score, remediation system or arbitrary remote shell. Remote commands are fixed: `joons-check local --json` for status and `joons-check ip --json` for IP. OpenSSH uses batch mode, strict known-host checking, no forwarding, and on non-Windows attempts connection reuse. Fleet status runs up to six checks in parallel. The default 5-second host deadline and 6-second fleet budget cover remote SSH work and scheduling. A local CPU sample or disk read already in progress can run longer. The per-host remote response limit is 65,536 bytes. Results retain inventory order. A `local = true` inventory entry participates under its configured ID; an unlisted local machine is not automatically added to fleet.
 
 ## Tools and CLI
 
@@ -51,9 +51,9 @@ id = "example_remote"
 ssh_alias = "example-ssh-alias"
 ```
 
-Unknown keys, duplicate IDs, `local` as ID, malformed IDs and invalid SSH aliases are rejected. IDs match `^[a-z][a-z0-9_-]{0,31}$`; aliases permit ASCII letters, digits, `.`, `_`, `-`, up to 128 characters and cannot start with `-`. A remote entry needs an alias; a local entry may omit it. Store real inventory and SSH configuration outside the repository.
+Unknown keys, duplicate IDs, `local` as ID, malformed IDs and invalid SSH aliases are rejected. IDs match `^[a-z][a-z0-9_-]{0,31}$`; aliases permit ASCII letters, digits, `.`, `_`, `-`, up to 128 characters and cannot start with `-`. At most one host may be marked `local = true`. Leave it out to collect only remote entries in fleet mode. A remote entry needs an alias; a local entry may omit it. Store real inventory and SSH configuration outside the repository.
 
-`JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` override defaults only for integers from 1000 to 120000; invalid values fall back. `RUST_LOG` controls stderr tracing. The remote collector must already be on the noninteractive remote PATH; authorization, verified host keys and existing SSH configuration belong to the operator.
+`JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` override the remote and queue budgets only for integers from 1000 to 120000; invalid values fall back. `RUST_LOG` controls stderr tracing. The remote collector must already be on the noninteractive remote PATH; authorization, verified host keys and existing SSH configuration belong to the operator.
 
 IP uses system `curl -4` against `https://icanhazip.com`, with a four-second curl limit and five-second wrapper, then the first existing DB-IP Lite MMDB candidate: nonempty `JOONS_DBIP_MMDB`, executable directory, `$HOME/.local/share/joons-check`, `%APPDATA%/joons-check`, then `/usr/local/share/joons-check` (all named `dbip-city-lite.mmdb`). The first existing file is used even if unreadable; no later candidate is tried in that case. DB-IP attribution is `IP geolocation by DB-IP (CC BY 4.0)`. `CN` maps to `china`, other known country codes to `global`, absent country to `unknown`. The measured exit is not the host's physical location.
 
@@ -137,3 +137,14 @@ For an approved update, compare revision, schemas and compatibility against base
 2. With authorization, edit on a new isolated branch or fork and open a PR. Attach the sanitized reproduction, expected and actual fields, root-cause hypothesis, affected revision, and proposed regression; omit private inventories, IP addresses, SSH details and credentials. Follow [AGENTS.md](AGENTS.md), including `[skip ci]` in commit messages and no new GitHub Actions workflows.
 3. Inspect the complete PR diff and any available GitHub checks; record their actual outcomes or absence. Hand off the native checks, target-platform evidence and authorized deployed MCP verification in [Change, verification and rollback](#change-verification-and-rollback) to a maintainer with the necessary access. Browser-visible checks alone do not establish those results or deployment.
 4. If an approved change must be reversed, have an authorized maintainer use a reviewed revert PR targeting that change without discarding unrelated work. Deployment rollback is a separate operator action. Repeat the relevant regression and authorized MCP verification on the restored revision and report results; never weaken SSH trust to make verification pass.
+
+
+### Isolated MCP contract
+
+Run the Developer contract checker against `check.contract.json` with
+`JOONS_CONTRACT_PROBE=1` set only for that invocation. It compares the
+inventory and status fixtures and a synthetic `check.ip` error against the
+advertised output schemas. This test makes no public IP request and cannot
+verify live connectivity. A normal `check.ip` call contacts an external
+echo service. A configured `check.status` collector can update its local
+last-success history when it reads target metrics.

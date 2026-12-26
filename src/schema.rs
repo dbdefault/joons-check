@@ -285,6 +285,15 @@ impl HostReport {
             Ok(())
         };
 
+        let any_missing = || {
+            self.cpu_usage_percent.is_none()
+                || self.cpu_sample_ms.is_none()
+                || self.memory_total_bytes.is_none()
+                || self.memory_available_bytes.is_none()
+                || self.uptime_seconds.is_none()
+                || self.disks.is_none()
+        };
+
         let all_null = || {
             self.platform.is_none()
                 && self.revision.is_none()
@@ -304,13 +313,7 @@ impl HostReport {
                     return Err("ok state must have null error_code".to_string());
                 }
                 validate_metadata()?;
-                if self.cpu_usage_percent.is_none()
-                    || self.cpu_sample_ms.is_none()
-                    || self.memory_total_bytes.is_none()
-                    || self.memory_available_bytes.is_none()
-                    || self.uptime_seconds.is_none()
-                    || self.disks.is_none()
-                {
+                if any_missing() {
                     return Err("ok state requires all metrics to be non-null".to_string());
                 }
                 validate_metrics()?;
@@ -320,13 +323,7 @@ impl HostReport {
                     return Err("partial state requires error_code METRIC_UNAVAILABLE".to_string());
                 }
                 validate_metadata()?;
-                let any_missing = self.cpu_usage_percent.is_none()
-                    || self.cpu_sample_ms.is_none()
-                    || self.memory_total_bytes.is_none()
-                    || self.memory_available_bytes.is_none()
-                    || self.uptime_seconds.is_none()
-                    || self.disks.is_none();
-                if !any_missing {
+                if !any_missing() {
                     return Err("partial state requires at least one null metric".to_string());
                 }
                 validate_metrics()?;
