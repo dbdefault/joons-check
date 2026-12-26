@@ -36,7 +36,14 @@ pub fn is_valid_commit(value: &str) -> bool {
 
 /// Validates a UTC RFC 3339 timestamp ending with `Z`.
 pub fn is_valid_utc_timestamp(value: &str) -> bool {
-    value.ends_with('Z') && time::OffsetDateTime::parse(value, &Rfc3339).is_ok()
+    parse_utc_timestamp(value).is_some()
+}
+
+pub(crate) fn parse_utc_timestamp(value: &str) -> Option<time::OffsetDateTime> {
+    if !value.ends_with('Z') {
+        return None;
+    }
+    time::OffsetDateTime::parse(value, &Rfc3339).ok()
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -21,17 +21,21 @@ pub fn sync(config: &Path, history: &mut History) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => History::new(),
         Err(e) => return Err(e),
     };
-    if saved.values().any(|t| {
-        !t.ends_with('Z')
-            || time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
-                .is_err()
-    }) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    // Validate the entire file before changing either copy. Fractional UTC
+    // seconds sort before the trailing Z in a plain string comparison.
+    let mut updates = Vec::new();
     for (id, ts) in &saved {
-        if history.get(id).is_none_or(|prev| prev < ts) {
-            history.insert(id.clone(), ts.clone());
+        let instant = crate::schema::parse_utc_timestamp(ts).ok_or(io::ErrorKind::InvalidData)?;
+        if history
+            .get(id)
+            .and_then(|prev| crate::schema::parse_utc_timestamp(prev))
+            .is_none_or(|prev| prev < instant)
+        {
+            updates.push((id, ts));
         }
+    }
+    for (id, ts) in updates {
+        history.insert(id.clone(), ts.clone());
     }
     if history != &saved {
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -47,6 +51,31 @@ pub fn sync(config: &Path, history: &mut History) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_compares_instants_and_preserves_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("hosts.toml");
+        let file = p.with_extension("last-ok.json");
+        let base = "2026-02-01T00:00:00Z";
+        let later = "2026-02-01T00:00:00.1Z";
+        for (disk, memory) in [(base, later), (later, base)] {
+            fs::write(&file, serde_json::json!({"a":disk}).to_string()).unwrap();
+            let mut current = History::from([("a".into(), memory.into())]);
+            sync(&p, &mut current).unwrap();
+            assert_eq!(current["a"], later);
+        }
+        for bad in ["2026-02-01T00:00:00+00:00", "2026-02-30T00:00:00Z"] {
+            let raw = serde_json::json!({"a":later,"b":bad}).to_string();
+            fs::write(&file, &raw).unwrap();
+            let mut current = History::new();
+            assert_eq!(
+                sync(&p, &mut current).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(current.is_empty());
+            assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        }
+    }
     #[test]
     fn restores_and_merges_without_regression() {
         let dir = tempfile::tempdir().unwrap();
