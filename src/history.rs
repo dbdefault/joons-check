@@ -29,7 +29,7 @@ pub fn sync(config: &Path, history: &mut History) -> io::Result<()> {
         if history
             .get(id)
             .and_then(|prev| crate::schema::parse_utc_timestamp(prev))
-            .is_none_or(|prev| prev < instant)
+            .is_none_or(|prev| prev <= instant)
         {
             updates.push((id, ts));
         }
@@ -74,6 +74,22 @@ mod tests {
             );
             assert!(current.is_empty());
             assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        }
+    }
+    #[test]
+    fn equivalent_instants_keep_the_disk_spelling_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("hosts.toml");
+        let file = p.with_extension("last-ok.json");
+        let a = "2026-02-01T00:00:00Z";
+        let b = "2026-02-01T00:00:00.000Z";
+        for (disk, memory) in [(a, b), (b, a)] {
+            let bytes = serde_json::to_vec_pretty(&serde_json::json!({"a":disk})).unwrap();
+            fs::write(&file, &bytes).unwrap();
+            let mut current = History::from([("a".into(), memory.into())]);
+            sync(&p, &mut current).unwrap();
+            assert_eq!(current["a"], disk);
+            assert_eq!(fs::read(&file).unwrap(), bytes);
         }
     }
     #[test]
