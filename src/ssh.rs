@@ -11,7 +11,7 @@ use crate::SCHEMA_VERSION;
 use crate::collector::collect_local_report;
 use crate::config::HostConfig;
 use crate::error::HostErrorCode;
-use crate::ip::{IpOutput, IpReport, collect_local_ip};
+use crate::ip::{IpOutput, IpReport, collect_local_ip_report};
 use crate::schema::{HostReport, Scope, StatusOutput};
 
 pub const MAX_CONCURRENCY: usize = 6;
@@ -553,12 +553,7 @@ pub async fn collect_remote_ip(
 pub async fn collect_host_ip(host: &HostConfig, opts: &RunnerOptions) -> IpOutput {
     let started = Instant::now();
     let report = if host.local {
-        collect_local_ip(&host.id)
-            .await
-            .results
-            .into_iter()
-            .next()
-            .unwrap()
+        collect_local_ip_report(&host.id).await
     } else {
         collect_remote_ip(host, opts, opts.host_timeout).await
     };
@@ -593,12 +588,7 @@ pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpO
                 };
                 let remaining = fleet_deadline.saturating_duration_since(Instant::now());
                 let report = if host.local {
-                    collect_local_ip(&host.id)
-                        .await
-                        .results
-                        .into_iter()
-                        .next()
-                        .unwrap()
+                    collect_local_ip_report(&host.id).await
                 } else {
                     collect_remote_ip(&host, &opts, opts.host_timeout.min(remaining)).await
                 };

@@ -205,7 +205,17 @@ fn cached_mmdb_reader(
 
 pub async fn collect_local_ip(id: &str) -> IpOutput {
     let started = Instant::now();
-    let report = match public_ip().await {
+    let report = collect_local_ip_report(id).await;
+    IpOutput::new(
+        Scope::Local,
+        started.elapsed().as_millis() as u64,
+        vec![report],
+    )
+}
+
+pub(crate) async fn collect_local_ip_report(id: &str) -> IpReport {
+    let started = Instant::now();
+    match public_ip().await {
         Err(e) => IpReport::error(id, started.elapsed().as_millis() as u64, e),
         Ok(ip) => {
             let mut report = IpReport::error(id, 0, "");
@@ -257,12 +267,7 @@ pub async fn collect_local_ip(id: &str) -> IpOutput {
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             report
         }
-    };
-    IpOutput::new(
-        Scope::Local,
-        started.elapsed().as_millis() as u64,
-        vec![report],
-    )
+    }
 }
 
 #[cfg(test)]

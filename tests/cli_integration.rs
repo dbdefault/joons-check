@@ -486,3 +486,53 @@ async fn timeout_progress_survives_cancellation() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn ip_local_scopes_preserve_report_and_timestamp_contract() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let cfg = dir.path().join("hosts.toml");
+    fs::write(&cfg, "[[hosts]]\nid = \"desk\"\nlocal = true\n").unwrap();
+    let curl = dir.path().join("curl");
+    fs::write(&curl, "#!/bin/sh\necho \"$FIXTURE_IP\"\n").unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let mmdb = dir.path().join("invalid.mmdb");
+    fs::write(&mmdb, "invalid").unwrap();
+    for (echo, state) in [("invalid", "error"), ("192.0.2.1", "partial")] {
+        for (arg, scope, id) in [
+            ("local", "local", "local"),
+            ("desk", "host", "desk"),
+            ("fleet", "fleet", "desk"),
+        ] {
+            for observed in [false, true] {
+                let mut cmd = bin_cmd();
+                cmd.env("PATH", dir.path())
+                    .env("FIXTURE_IP", echo)
+                    .env("JOONS_DBIP_MMDB", &mmdb)
+                    .arg("--config")
+                    .arg(&cfg)
+                    .args(["ip", arg, "--json"]);
+                if observed {
+                    cmd.arg("--with-observed-at");
+                }
+                let response = cmd.assert().success();
+                let out: serde_json::Value =
+                    serde_json::from_slice(&response.get_output().stdout).unwrap();
+                assert_eq!(out["schema_version"], 1);
+                assert_eq!(out["scope"], scope);
+                assert_eq!(out["results"].as_array().unwrap().len(), 1);
+                let row = &out["results"][0];
+                assert_eq!(row["id"], id);
+                assert_eq!(row["state"], state);
+                assert!(row["error"].is_string());
+                assert_eq!(
+                    row["public_ip"].as_str(),
+                    (state == "partial").then_some(echo)
+                );
+                assert_eq!(row.get("observed_at_epoch_s").is_some(), observed);
+                assert!(out["elapsed_ms"].as_u64().unwrap() >= row["elapsed_ms"].as_u64().unwrap());
+            }
+        }
+    }
+}
