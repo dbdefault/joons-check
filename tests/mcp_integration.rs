@@ -166,6 +166,10 @@ ssh_alias = "lab-readonly"
             .unwrap()
             .contains("last successful")
     );
+    let timing = status_tool.description.as_deref().unwrap();
+    for detail in ["elapsed_ms", "SSH", "cpu_sample_ms", "client round trip"] {
+        assert!(timing.contains(detail), "{detail}");
+    }
     assert_eq!(ip_tool.input_schema, status_tool.input_schema);
     assert_eq!(
         ip_tool.annotations.as_ref().and_then(|a| a.read_only_hint),

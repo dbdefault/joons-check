@@ -22,7 +22,7 @@
     {
       "id": "check.status",
       "category": "Systems/Snapshot",
-      "description": "Read local, named or fleet CPU, memory and disk counters."
+      "description": "Read local, named or fleet CPU, memory and disk counters. Remote results[].elapsed_ms includes SSH transport and collection as timed by the caller. It differs from the CPU sampling interval (cpu_sample_ms) and excludes the full client round trip."
     },
     {
       "id": "check.ip",

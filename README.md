@@ -115,6 +115,7 @@ Example MCP client configuration:
 | --- | --- | --- | --- |
 | `check.list` | Yes | [list-input.schema.json](schema/list-input.schema.json) | [list-output.schema.json](schema/list-output.schema.json) |
 | `check.status` | Yes | [status-input.schema.json](schema/status-input.schema.json) | [status-output.schema.json](schema/status-output.schema.json) |
+| `check.ip` | Yes | [status-input.schema.json](schema/status-input.schema.json) | Measured public egress IP and available geolocation for each selected host. See [IP check](#ip-check). |
 
 Example `check.status` arguments:
 - `{}` or `{"scope": "local"}` — local machine snapshot
@@ -125,6 +126,10 @@ Example `check.status` arguments:
 
 - Selective `sysinfo` refresh: samples CPU twice on the same `System` instance across `MINIMUM_CPU_UPDATE_INTERVAL`.
 - Monotonic `elapsed_ms` and UTC RFC 3339 (`Z`) `observed_at`.
+  For a remote status report, the caller measures `results[].elapsed_ms` from
+  SSH startup through command completion, including the remote collection.
+  The full client round trip and the CPU sample window (`cpu_sample_ms`)
+  are separate measurements.
 - Integer byte counts with `available <= total` enforced for memory and every disk.
 - Opaque, deterministic local fixed volume IDs (`vol1`, `vol2`, ...); network and removable media are excluded.
 - Unreadable metrics return `null` with `state: "partial"` and `error_code: "METRIC_UNAVAILABLE"`.
