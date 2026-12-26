@@ -68,7 +68,7 @@ impl CheckServer {
 
         let mut status_tool = Tool::new(
             "check.status",
-            "Read local, named or fleet CPU, memory and disk counters. Fleet includes the local host; a slow host times out in-envelope without blocking others.",
+            "Read local, named or fleet CPU, memory and disk counters. Fleet covers configured entries only, including this machine when marked local. Inspect results[].state for each host. last_success_at can refer to a previous run even on timeout.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         status_tool.output_schema = Some(parse_schema_object(STATUS_OUTPUT_SCHEMA));
@@ -76,7 +76,7 @@ impl CheckServer {
 
         let mut ip_tool = Tool::new(
             "check.ip",
-            "Measure public IPv4 (curl -4), country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet includes the local host. Route search by measured exit zone, not physical location when choosing search.searxng_cn vs search.searxng_global; procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
+            "Measure public IPv4 (curl -4), country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet covers configured entries only, including this machine when marked local. Check results[].state before using an exit measurement. Route search by measured exit zone, not physical location when choosing search.searxng_cn vs search.searxng_global; procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         ip_tool.annotations = Some(read_only_annotations());
