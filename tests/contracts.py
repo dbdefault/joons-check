@@ -53,9 +53,9 @@ class Contracts(unittest.TestCase):
 
     def test_inputs(self):
         validate('list-input', {})
-        for x in [{}, dict(scope='local'), dict(scope='host', id='office'), dict(scope='fleet')]:
+        for x in [{}, dict(scope='local'), dict(scope='host', id='office'), dict(scope='host',id='local-1'), dict(scope='fleet')]:
             validate('status-input', x)
-        for x in [dict(scope='host'), dict(id='office'), dict(scope='fleet', id='office'),
+        for x in [dict(scope='host',id='local'), dict(scope='host'), dict(id='office'), dict(scope='fleet', id='office'),
                   dict(scope='host', id='-o'), dict(scope='host', id='user@example'),
                   dict(scope='host', id='127.0.0.1'), dict(command='whoami')]:
             with self.assertRaises(ValidationError):
