@@ -118,18 +118,75 @@ fn build_ssh_command_for(opts: &RunnerOptions, ssh_alias: &str, remote_command: 
     cmd
 }
 
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
-    limit: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut buf = Vec::new();
-    let mut limited = reader.take((limit + 1) as u64);
-    limited.read_to_end(&mut buf).await?;
-    let exceeded = buf.len() > limit;
-    if exceeded {
-        buf.truncate(limit);
+#[derive(Debug, thiserror::Error)]
+enum CaptureError {
+    #[error("response exceeds the configured limit")]
+    OutputLimit,
+    #[error("collection deadline exceeded")]
+    Deadline,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Default)]
+struct Capture {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl Capture {
+    async fn read(
+        &mut self,
+        stdout: impl tokio::io::AsyncRead + Unpin,
+        mut stderr: impl tokio::io::AsyncRead + Unpin,
+        response_limit: usize,
+        diagnostic_limit: usize,
+    ) -> Result<(), CaptureError> {
+        // Fail immediately on byte N+1. Waiting for stderr EOF first can
+        // deadlock when the child is blocked writing more stdout.
+        let response = async {
+            let mut reader = stdout.take((response_limit as u64).saturating_add(1));
+            if reader.read_to_end(&mut self.stdout).await? > response_limit {
+                return Err(CaptureError::OutputLimit);
+            }
+            Ok(())
+        };
+        let diagnostics = async {
+            (&mut stderr)
+                .take(diagnostic_limit as u64)
+                .read_to_end(&mut self.stderr)
+                .await?;
+            // Keep just the bounded prefix while allowing the writer to exit.
+            tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+            Ok(())
+        };
+        tokio::try_join!(response, diagnostics)?;
+        Ok(())
     }
-    Ok((buf, exceeded))
+
+    async fn wait(
+        &mut self,
+        mut child: tokio::process::Child,
+        deadline: Duration,
+        response_limit: usize,
+        diagnostic_limit: usize,
+    ) -> Result<std::process::ExitStatus, CaptureError> {
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+        let work = async {
+            self.read(stdout, stderr, response_limit, diagnostic_limit)
+                .await?;
+            child.wait().await.map_err(CaptureError::Io)
+        };
+        let result = tokio::time::timeout(deadline, work)
+            .await
+            .unwrap_or(Err(CaptureError::Deadline));
+        if result.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        result
+    }
 }
 
 /// Classifies a non-zero SSH or remote collector exit using exit status and
@@ -277,7 +334,7 @@ pub async fn collect_remote_host(
     let started = Instant::now();
 
     let mut cmd = build_ssh_command(opts, &host.ssh_alias);
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(host = %host.id, error = %e, "failed to spawn ssh process");
@@ -289,43 +346,17 @@ pub async fn collect_remote_host(
         }
     };
 
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
-
-    let max_bytes = opts.max_response_bytes;
-    // Retain partial buffers across cancellation. Never log SSH diagnostics.
-    let mut out_buf = Vec::new();
-    let mut err_buf = Vec::new();
-    let work = async {
-        let mut out = (&mut stdout).take((max_bytes + 1) as u64);
-        let mut err = (&mut stderr).take(65536);
-        let (out_res, err_res) =
-            tokio::join!(out.read_to_end(&mut out_buf), err.read_to_end(&mut err_buf));
-        let stdout_exceeded = out_res? > max_bytes;
-        err_res?;
-        if stdout_exceeded {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Ok::<_, std::io::Error>(None);
+    let mut captured = Capture::default();
+    match captured
+        .wait(child, deadline, opts.max_response_bytes, 65_536)
+        .await
+    {
+        Err(CaptureError::Deadline) => {
+            let mut r = HostReport::timeout(&host.id, started.elapsed().as_millis() as u64);
+            r.failure_phase = Some(ssh_phase(&captured.stderr, !captured.stdout.is_empty()));
+            r
         }
-
-        let status = child.wait().await?;
-        Ok(Some(status))
-    };
-
-    match tokio::time::timeout(deadline, work).await {
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            {
-                let mut r = HostReport::timeout(&host.id, started.elapsed().as_millis() as u64);
-                r.failure_phase = Some(ssh_phase(&err_buf, !out_buf.is_empty()));
-                r
-            }
-        }
-        Ok(Err(e)) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+        Err(CaptureError::Io(e)) => {
             tracing::warn!(host = %host.id, error = %e, "ssh I/O error");
             HostReport::error(
                 &host.id,
@@ -333,17 +364,17 @@ pub async fn collect_remote_host(
                 HostErrorCode::TransportFailed,
             )
         }
-        Ok(Ok(None)) => HostReport::error(
+        Err(CaptureError::OutputLimit) => HostReport::error(
             &host.id,
             started.elapsed().as_millis() as u64,
             HostErrorCode::OutputLimit,
         ),
-        Ok(Ok(Some(status))) => {
+        Ok(status) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if status.success() {
-                parse_and_validate_remote_response(&host.id, elapsed_ms, &out_buf)
+                parse_and_validate_remote_response(&host.id, elapsed_ms, &captured.stdout)
             } else {
-                let stderr_text = String::from_utf8_lossy(&err_buf);
+                let stderr_text = String::from_utf8_lossy(&captured.stderr);
                 let safe_lines = stderr_text
                     .lines()
                     .filter(|s| !s.starts_with("debug"))
@@ -362,7 +393,7 @@ pub async fn collect_remote_host(
                         HostErrorCode::AccessDenied => "SSH_AUTH",
                         HostErrorCode::HostKeyRejected => "HOST_KEY",
                         HostErrorCode::CollectorMissing => "REMOTE_COMMAND",
-                        _ => ssh_phase(&err_buf, !out_buf.is_empty()),
+                        _ => ssh_phase(&captured.stderr, !captured.stdout.is_empty()),
                     });
                     r
                 }
@@ -464,7 +495,7 @@ pub async fn collect_remote_ip(
 ) -> IpReport {
     let started = Instant::now();
     let mut cmd = build_ssh_command_for(opts, &host.ssh_alias, IP_REMOTE_COMMAND);
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return IpReport::error(
@@ -474,28 +505,12 @@ pub async fn collect_remote_ip(
             );
         }
     };
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
-    let max_bytes = opts.max_response_bytes;
-    let work = async {
-        let (out_res, err_res) = tokio::join!(
-            read_bounded(&mut stdout, max_bytes),
-            read_bounded(&mut stderr, MAX_STDERR_BYTES)
-        );
-        let (stdout_bytes, exceeded) = out_res?;
-        let (stderr_bytes, _) = err_res?;
-        if exceeded {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Ok::<_, std::io::Error>((None, stdout_bytes, stderr_bytes, true));
-        }
-        let status = child.wait().await?;
-        Ok((Some(status), stdout_bytes, stderr_bytes, false))
-    };
-    match tokio::time::timeout(deadline, work).await {
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+    let mut captured = Capture::default();
+    match captured
+        .wait(child, deadline, opts.max_response_bytes, MAX_STDERR_BYTES)
+        .await
+    {
+        Err(CaptureError::Deadline) => {
             let mut r = IpReport::error(
                 &host.id,
                 started.elapsed().as_millis() as u64,
@@ -504,24 +519,26 @@ pub async fn collect_remote_ip(
             r.state = "timeout".to_string();
             r
         }
-        Ok(Err(e)) => IpReport::error(
+        Err(CaptureError::Io(e)) => IpReport::error(
             &host.id,
             started.elapsed().as_millis() as u64,
             format!("ssh I/O error: {e}"),
         ),
-        Ok(Ok((_, _, _, true))) => IpReport::error(
+        Err(CaptureError::OutputLimit) => IpReport::error(
             &host.id,
             started.elapsed().as_millis() as u64,
             "OUTPUT_LIMIT",
         ),
-        Ok(Ok((Some(status), stdout_bytes, stderr_bytes, false))) => {
+        Ok(status) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if !status.success() {
-                let code =
-                    classify_nonzero_exit(status.code(), &String::from_utf8_lossy(&stderr_bytes));
+                let code = classify_nonzero_exit(
+                    status.code(),
+                    &String::from_utf8_lossy(&captured.stderr),
+                );
                 return IpReport::error(&host.id, elapsed_ms, code.as_str());
             }
-            match serde_json::from_slice::<IpOutput>(&stdout_bytes) {
+            match serde_json::from_slice::<IpOutput>(&captured.stdout) {
                 Ok(env)
                     if env.schema_version == SCHEMA_VERSION
                         && env.scope == Scope::Local
@@ -535,11 +552,6 @@ pub async fn collect_remote_ip(
                 _ => IpReport::error(&host.id, elapsed_ms, "INVALID_RESPONSE"),
             }
         }
-        Ok(Ok((None, _, _, false))) => IpReport::error(
-            &host.id,
-            started.elapsed().as_millis() as u64,
-            "TRANSPORT_FAILED",
-        ),
     }
 }
 
@@ -607,6 +619,26 @@ pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stream_limits_are_independent_of_pipe_capacity() {
+        let mut capture = Capture::default();
+        let (_writer, open_stderr) = tokio::io::duplex(1);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            capture.read(&b"12345"[..], open_stderr, 4, 2),
+        )
+        .await
+        .expect("stderr is deliberately open");
+        assert!(matches!(result, Err(CaptureError::OutputLimit)));
+        assert_eq!(capture.stdout.len(), 5);
+
+        let mut capture = Capture::default();
+        let noisy = vec![b'x'; 1024 * 1024];
+        capture.read(&b"1234"[..], &noisy[..], 4, 2).await.unwrap();
+        assert_eq!(capture.stdout, b"1234");
+        assert_eq!(capture.stderr, b"xx");
+    }
 
     #[test]
     fn deadline_override_parsing() {

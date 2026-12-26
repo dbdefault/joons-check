@@ -275,6 +275,17 @@ EOF
     printf '{"schema_version":2,"scope":"local","elapsed_ms":1,"results":[]}'
     exit 0
     ;;
+  exceed_and_hold)
+    printf '%129s' ''
+    exec sleep 3
+    ;;
+  exact_limit) printf '%128s' '' ;;
+  noisy_denial)
+    echo "Permission denied (publickey)." >&2
+    i=0
+    while [ "$i" -lt 128 ]; do printf '%4096s' '' >&2; i=$((i+1)); done
+    exit 255
+    ;;
   oversize_alias)
     python3 -c 'print("x" * 70000)'
     exit 0
@@ -305,6 +316,41 @@ esac
     perms.set_mode(0o755);
     fs::set_permissions(&script, perms).unwrap();
     script
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_output_bound_does_not_wait_for_the_other_pipe_to_close() {
+    use joons_check::ssh::{collect_remote_host, collect_remote_ip};
+    let tmp = TempDir::new().unwrap();
+    let opts = RunnerOptions {
+        ssh_program: create_mock_ssh(tmp.path()).into_os_string(),
+        use_openssh_flags: false,
+        max_response_bytes: 128,
+        ..Default::default()
+    };
+    for (alias, expected) in [
+        ("exact_limit", HostErrorCode::InvalidResponse),
+        ("exceed_and_hold", HostErrorCode::OutputLimit),
+        ("noisy_denial", HostErrorCode::AccessDenied),
+    ] {
+        let host = HostConfig {
+            id: "mock".into(),
+            ssh_alias: alias.into(),
+            local: false,
+        };
+        let deadline = Duration::from_secs(1);
+        let (report, ip) = tokio::join!(
+            collect_remote_host(&host, &opts, deadline),
+            collect_remote_ip(&host, &opts, deadline)
+        );
+        assert_eq!(
+            (report.error_code, ip.error.as_deref()),
+            (Some(expected), Some(expected.as_str())),
+            "{alias}"
+        );
+        assert!(report.validate().is_ok());
+    }
 }
 
 #[cfg(unix)]
