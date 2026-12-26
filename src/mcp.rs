@@ -153,7 +153,7 @@ impl ServerHandler for CheckServer {
                 Ok(CallToolResult::structured(value).into())
             }
             "check.status" => {
-                let input: StatusInput = serde_json::from_value(args_value).map_err(|e| {
+                let input: StatusInput = parse_status_input(args_value).map_err(|e| {
                     ErrorData::invalid_params(format!("invalid check.status arguments: {e}"), None)
                 })?;
                 let resolved = input
@@ -210,7 +210,7 @@ impl ServerHandler for CheckServer {
                 Ok(result.into())
             }
             "check.ip" => {
-                let input: StatusInput = serde_json::from_value(args_value).map_err(|e| {
+                let input: StatusInput = parse_status_input(args_value).map_err(|e| {
                     ErrorData::invalid_params(format!("invalid check.ip arguments: {e}"), None)
                 })?;
                 let resolved = input
@@ -252,4 +252,24 @@ pub async fn serve_stdio(
     let server = CheckServer::new(config_path, runner_options);
     server.serve(stdio()).await?.waiting().await?;
     Ok(())
+}
+
+fn parse_status_input(value: Value) -> Result<StatusInput, serde_json::Error> {
+    if ["scope", "id"]
+        .iter()
+        .any(|key| value.get(*key).is_some_and(Value::is_null))
+    {
+        return Err(serde::de::Error::custom(
+            "omit scope or id instead of passing null",
+        ));
+    }
+    serde_json::from_value(value)
+}
+
+#[test]
+fn omitted_status_fields_are_distinct_from_null() {
+    assert!(parse_status_input(serde_json::json!({})).is_ok());
+    for key in ["id", "scope"] {
+        assert!(parse_status_input(serde_json::json!({(key):null})).is_err());
+    }
 }
