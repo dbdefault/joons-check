@@ -68,7 +68,7 @@ fn build_ssh_command(opts: &RunnerOptions, ssh_alias: &str) -> Command {
 }
 
 fn build_ssh_command_for(opts: &RunnerOptions, ssh_alias: &str, remote_command: &str) -> Command {
-    let mut cmd = Command::new(&opts.ssh_program);
+    let mut cmd = crate::background_async(&opts.ssh_program);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

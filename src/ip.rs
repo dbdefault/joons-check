@@ -152,7 +152,7 @@ pub fn mmdb_candidates() -> Vec<PathBuf> {
 async fn public_ip() -> Result<IpAddr, String> {
     let out = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::process::Command::new("curl")
+        crate::background_async("curl")
             .args(["-4", "-fsS", "--max-time", "4", ECHO_URL])
             .kill_on_drop(true)
             .output(),
