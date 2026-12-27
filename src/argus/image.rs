@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
-fn ordinary(path: &Path) -> io::Result<bool> {
+pub(super) fn ordinary(path: &Path) -> io::Result<bool> {
     let meta = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {

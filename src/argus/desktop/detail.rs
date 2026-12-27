@@ -1,5 +1,7 @@
-//! Local, typed requests from the packaged Check client. Both ends verify the
-//! peer image before sending any payload. The companion never executes input.
+//! Local, typed requests from session zero. The desktop can pin the service
+//! account when Windows denies access to the caller's process object. The
+//! companion never executes input and cannot access the client's token.
+use super::super::account::{self, Account};
 use super::super::query::{self, Query, Report};
 use super::{ErrorCode, NamedPipeServer, installed_app, make_pipe, session, verified_process};
 use std::{
@@ -20,7 +22,10 @@ use windows_sys::Win32::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_ANONYMOUS,
         SECURITY_SQOS_PRESENT,
     },
-    System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
+    System::Pipes::{
+        GetNamedPipeClientProcessId, GetNamedPipeClientSessionId, GetNamedPipeServerProcessId,
+        GetNamedPipeServerSessionId,
+    },
 };
 
 const ENDPOINT: &str = r"\\.\pipe\JOONS.Check.Argus.v1.Query";
@@ -28,8 +33,12 @@ const MAX_REQUEST: usize = 2048;
 const MAX_ANSWER: usize = 192 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn make(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-    make_pipe(name, first, true)
+fn make(name: &str, first: bool, binding: Option<&Account>) -> io::Result<NamedPipeServer> {
+    let rights = binding.map(Account::rights);
+    let acl = rights
+        .as_deref()
+        .unwrap_or("D:P(A;;GA;;;OW)(A;;0x12008b;;;SY)(A;;0x12008b;;;BA)\0");
+    make_pipe(name, first, Some(acl))
 }
 
 fn connect(name: &str) -> io::Result<NamedPipeClient> {
@@ -54,19 +63,31 @@ fn connect(name: &str) -> io::Result<NamedPipeClient> {
     unsafe { NamedPipeClient::from_raw_handle(h) }
 }
 
-fn client_guard(pipe: &NamedPipeServer) -> io::Result<OwnedHandle> {
+fn client_guard(
+    pipe: &NamedPipeServer,
+    binding: Option<&Account>,
+) -> io::Result<Option<OwnedHandle>> {
     let mut pid = 0;
-    // SAFETY: the connected server remains alive and pid points to a u32.
-    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0
-        || session(pid)? != 0
-    {
+    let mut id = u32::MAX;
+    // SAFETY: both output variables live across their synchronous calls.
+    // Use the connected pipe, not a second, more privileged process query.
+    let ok = unsafe {
+        GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut id) != 0
+            && GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) != 0
+    };
+    if !ok || id != 0 || pid == 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    verified_process(
-        pid,
-        &std::env::current_exe()?.with_file_name("joons-check.exe"),
-        false,
-    )
+    let handle = match super::open_process(pid, false) {
+        Ok(handle) => handle,
+        // The OS already authenticated the caller against this instance's
+        // pinned account ACL. Only this specific OpenProcess denial can use
+        // account authentication. Never accept an image mismatch.
+        Err(e) if binding.is_some() && e.raw_os_error() == Some(5) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let expected = std::env::current_exe()?.with_file_name("joons-check.exe");
+    super::verify_image(handle, &expected, false).map(Some)
 }
 
 async fn read_query(pipe: &mut NamedPipeServer) -> io::Result<Query> {
@@ -80,8 +101,13 @@ async fn read_query(pipe: &mut NamedPipeServer) -> io::Result<Query> {
     Query::parse(value).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-async fn answer(pipe: &mut NamedPipeServer, app: &Path, limit: &Semaphore) -> io::Result<()> {
-    let _client = client_guard(pipe)?;
+async fn answer(
+    pipe: &mut NamedPipeServer,
+    app: &Path,
+    limit: &Semaphore,
+    binding: Option<&Account>,
+) -> io::Result<()> {
+    let _client = client_guard(pipe, binding)?;
     let q = tokio::time::timeout(IO_TIMEOUT, read_query(pipe)).await??;
     let response = match limit.try_acquire() {
         Ok(_permit) => query::direct(app, &q).await,
@@ -98,19 +124,24 @@ async fn answer(pipe: &mut NamedPipeServer, app: &Path, limit: &Semaphore) -> io
     .await?
 }
 
-async fn publish(mut pipe: NamedPipeServer, app: PathBuf, limit: Arc<Semaphore>) -> io::Result<()> {
+async fn publish(
+    mut pipe: NamedPipeServer,
+    app: PathBuf,
+    limit: Arc<Semaphore>,
+    binding: Option<Account>,
+) -> io::Result<()> {
     loop {
         match pipe.connect().await {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(232) => {
-                pipe = make(ENDPOINT, false)?;
+                pipe = make(ENDPOINT, false, binding.as_ref())?;
                 continue;
             }
             Err(e) => return Err(e),
         }
-        let next = make(ENDPOINT, false)?;
+        let next = make(ENDPOINT, false, binding.as_ref())?;
         // A disconnect, invalid request or untrusted client ends only this exchange.
-        let _ = answer(&mut pipe, &app, &limit).await;
+        let _ = answer(&mut pipe, &app, &limit, binding.as_ref()).await;
         pipe = next;
     }
 }
@@ -120,7 +151,9 @@ pub(super) fn start(
     app: &Path,
     limit: Arc<Semaphore>,
 ) -> io::Result<()> {
-    work.spawn(publish(make(ENDPOINT, true)?, app.to_owned(), limit));
+    let binding = account::load(&std::env::current_exe()?.with_file_name("argus-client.sid"))?;
+    let pipe = make(ENDPOINT, true, binding.as_ref())?;
+    work.spawn(publish(pipe, app.to_owned(), limit, binding));
     Ok(())
 }
 
@@ -133,10 +166,13 @@ async fn fetch(q: &Query) -> Result<Report, ErrorCode> {
         _ => Unavailable,
     })?;
     let mut pid = 0;
-    // SAFETY: the open pipe stays in scope and pid points to a u32.
-    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0
-        || session(pid).map_err(|_| AccessDenied)? == 0
-    {
+    let mut id = 0;
+    // SAFETY: the pipe is live and both outputs are writable.
+    let ok = unsafe {
+        GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) != 0
+            && GetNamedPipeServerSessionId(pipe.as_raw_handle(), &mut id) != 0
+    };
+    if !ok || id == 0 || pid == 0 {
         return Err(AccessDenied);
     }
     let helper = std::env::current_exe()
@@ -191,14 +227,14 @@ mod tests {
     #[tokio::test]
     async fn detail_channel_rejects_a_non_check_client_and_is_reusable() {
         let name = format!(r"\\.\pipe\JOONS.Check.QueryTest.{}", std::process::id());
-        let mut listener = make(&name, true).unwrap();
-        assert!(make(&name, true).is_err());
+        let mut listener = make(&name, true, None).unwrap();
+        assert!(make(&name, true, None).is_err());
         for _ in 0..2 {
             let mut client = connect(&name).unwrap();
             listener.connect().await.unwrap();
-            let next = make(&name, false).unwrap();
+            let next = make(&name, false, None).unwrap();
             // A unit-test executable is not the packaged Check sibling.
-            assert!(client_guard(&listener).is_err());
+            assert!(client_guard(&listener, None).is_err());
             client.write_u32_le(2).await.unwrap();
             client.write_all(b"{}").await.unwrap();
             let q = read_query(&mut listener).await.unwrap();
@@ -212,6 +248,20 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn a_pinned_acl_does_not_accept_the_wrong_readable_image() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("argus-client.sid");
+        std::fs::write(&path, "S-1-5-21-123-456-789-1001").unwrap();
+        let binding = account::load(&path).unwrap().unwrap();
+        let name = format!(r"\\.\pipe\JOONS.Check.BoundTest.{}", std::process::id());
+        let server = make(&name, true, Some(&binding)).unwrap();
+        let _client = connect(&name).unwrap();
+        server.connect().await.unwrap();
+        assert!(client_guard(&server, Some(&binding)).is_err());
+        // Ensure the owner can keep a listener open on the same restricted pipe.
+        make(&name, false, Some(&binding)).unwrap();
+    }
+    #[tokio::test]
     async fn oversized_and_non_query_frames_fail_before_launch() {
         for (i, b) in [
             (&b""[..], 8193u32),
@@ -223,7 +273,7 @@ mod tests {
         .enumerate()
         {
             let name = format!(r"\\.\pipe\JOONS.Check.BadQuery.{}.{i}", std::process::id());
-            let mut server = make(&name, true).unwrap();
+            let mut server = make(&name, true, None).unwrap();
             let mut client = connect(&name).unwrap();
             server.connect().await.unwrap();
             client.write_u32_le(b.1).await.unwrap();

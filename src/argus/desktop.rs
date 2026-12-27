@@ -1,5 +1,5 @@
 //! Private aggregate endpoints are outbound only. Detailed reads use
-//! a separate channel with restricted data writes and mutual image checks.
+//! a separate, access-controlled channel with restricted data writes.
 //! The Argus pipe is never opened, proxied or reconfigured by this code.
 mod detail;
 use super::{Data, ErrorCode, Reading, View, bridge, report};
@@ -127,7 +127,7 @@ fn current_account() -> io::Result<String> {
     name.map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-fn verified_process(pid: u32, expected: &Path, monitor: bool) -> io::Result<OwnedHandle> {
+fn open_process(pid: u32, monitor: bool) -> io::Result<OwnedHandle> {
     let access = PROCESS_QUERY_LIMITED_INFORMATION | if monitor { PROCESS_SYNCHRONIZE } else { 0 };
     // SAFETY: no handle inheritance. OpenProcess returns null on failure.
     let raw = unsafe { OpenProcess(access, 0, pid) };
@@ -135,7 +135,14 @@ fn verified_process(pid: u32, expected: &Path, monitor: bool) -> io::Result<Owne
         return Err(io::Error::last_os_error());
     }
     // SAFETY: this is the only owner of the newly opened process handle.
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+fn verified_process(pid: u32, expected: &Path, monitor: bool) -> io::Result<OwnedHandle> {
+    verify_image(open_process(pid, monitor)?, expected, monitor)
+}
+
+fn verify_image(handle: OwnedHandle, expected: &Path, monitor: bool) -> io::Result<OwnedHandle> {
     let mut buffer = vec![0u16; 32768];
     let mut size = buffer.len() as u32;
     // SAFETY: the handle is live and size describes the writable UTF-16 buffer.
@@ -155,17 +162,11 @@ fn verified_process(pid: u32, expected: &Path, monitor: bool) -> io::Result<Owne
 }
 
 fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-    make_pipe(name, first, false)
+    make_pipe(name, first, None)
 }
 
-fn make_pipe(name: &str, first: bool, detail: bool) -> io::Result<NamedPipeServer> {
-    // Only the owner may create instances. System and local administrators
-    // can read. Detail requests add FILE_WRITE_DATA without FILE_APPEND_DATA.
-    let rights = if detail {
-        "D:P(A;;GA;;;OW)(A;;0x12008b;;;SY)(A;;0x12008b;;;BA)\0"
-    } else {
-        "D:P(A;;GA;;;OW)(A;;GR;;;SY)(A;;GR;;;BA)\0"
-    };
+fn make_pipe(name: &str, first: bool, detail: Option<&str>) -> io::Result<NamedPipeServer> {
+    let rights = detail.unwrap_or("D:P(A;;GA;;;OW)(A;;GR;;;SY)(A;;GR;;;BA)\0");
     let sddl: Vec<u16> = rights.encode_utf16().collect();
     let mut sd = std::ptr::null_mut();
     // SAFETY: terminated UTF-16 input, valid output pointer, optional size omitted.
@@ -189,7 +190,7 @@ fn make_pipe(name: &str, first: bool, detail: bool) -> io::Result<NamedPipeServe
     // Windows copies the descriptor. Free the allocation on either result.
     unsafe {
         let pipe = ServerOptions::new()
-            .access_inbound(detail)
+            .access_inbound(detail.is_some())
             .access_outbound(true)
             .first_pipe_instance(first)
             .reject_remote_clients(true)

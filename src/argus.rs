@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 #[cfg(any(windows, test))]
+mod account;
+#[cfg(any(windows, test))]
 mod bridge;
 #[cfg(windows)]
 mod desktop;
