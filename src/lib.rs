@@ -2,6 +2,7 @@
 //!
 //! Read-only Windows and Linux host snapshot library and MCP server.
 
+pub mod argus;
 pub mod collector;
 pub mod config;
 pub mod error;

@@ -92,7 +92,15 @@ impl CheckServer {
         ip_tool.output_schema = Some(Arc::clone(&IP_OUTPUT_SCHEMA));
         ip_tool.annotations = Some(read_only_annotations().open_world(true));
 
-        vec![list_tool, status_tool, ip_tool]
+        let mut argus_tool = Tool::new(
+            "check.argus",
+            "Read aggregate Windows CPU, memory, GPU and process counts or a bounded Argus history series from this PC. Choose a Windows target_pc explicitly in the gateway. Start Argus with AI access and the local session companion for non-interactive callers. Check state and error_code. No program details or remote host selection.",
+            parse_schema_object(include_str!("../schema/argus-input.schema.json")),
+        );
+        argus_tool.output_schema = Some(Arc::clone(&crate::argus::OUTPUT_SCHEMA));
+        argus_tool.annotations = Some(read_only_annotations());
+
+        vec![list_tool, status_tool, ip_tool, argus_tool]
     }
 }
 
@@ -134,6 +142,7 @@ impl ServerHandler for CheckServer {
                     }
                     v
                 }),
+                "check.argus" => serde_json::to_value(crate::argus::probe()),
                 "check.ip" => serde_json::to_value(IpOutput::new(
                     Scope::Local,
                     0,
@@ -152,6 +161,14 @@ impl ServerHandler for CheckServer {
             })
         };
         match request.name.as_ref() {
+            "check.argus" => {
+                let input = serde_json::from_value(args_value).map_err(|_| {
+                    ErrorData::invalid_params("invalid check.argus arguments", None)
+                })?;
+                let result = serde_json::to_value(crate::argus::read(input).await)
+                    .map_err(|_| ErrorData::internal_error("Argus response unavailable", None))?;
+                Ok(CallToolResult::structured(result).into())
+            }
             "check.list" => {
                 let _input: ListInput = serde_json::from_value(args_value).map_err(|e| {
                     ErrorData::invalid_params(format!("invalid check.list arguments: {e}"), None)

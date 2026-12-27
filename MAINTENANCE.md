@@ -11,7 +11,7 @@
 
 [AGENTS.md](AGENTS.md) governs portability, private data and verification. [src/main.rs](src/main.rs) parses CLI commands; [src/mcp.rs](src/mcp.rs) `CheckServer` exposes MCP tools. [src/config.rs](src/config.rs) loads and validates inventory. [src/collector.rs](src/collector.rs) uses `sysinfo` for local snapshots; [src/ssh.rs](src/ssh.rs) `RunnerOptions`, `collect_host_snapshot`, and `collect_fleet_snapshot` bound remote work. [src/schema.rs](src/schema.rs) defines scope and validates reports; [schema/](schema/) and [fixtures/](fixtures/) are compatibility artifacts. [src/ip.rs](src/ip.rs) collects exit IP and DB-IP geolocation. [STANDARD.md](STANDARD.md), [module.json](module.json), and [tests/](tests/) supply additional contracts and coverage.
 
-This is an on-demand snapshot, not a daemon, historical monitor, score, remediation system or arbitrary remote shell. Remote commands are fixed: `joons-check local --json` for status and `joons-check ip --json` for IP. OpenSSH uses batch mode, strict known-host checking, no forwarding, and on non-Windows attempts connection reuse. Fleet status runs up to six checks in parallel. The default 5-second host deadline and 6-second fleet budget cover remote SSH work and scheduling. A local CPU sample or disk read already in progress can run longer. The per-host remote response limit is 65,536 bytes. Results retain inventory order. A `local = true` inventory entry participates under its configured ID; an unlisted local machine is not automatically added to fleet.
+The portable tools take on-demand snapshots. See [Argus](docs/argus.md) for the optional Windows desktop companion and its lifetime. Remote commands are fixed: `joons-check local --json` for status and `joons-check ip --json` for IP. OpenSSH uses batch mode, strict known-host checking, no forwarding, and on non-Windows attempts connection reuse. Fleet status runs up to six checks in parallel. The default 5-second host deadline and 6-second fleet budget cover remote SSH work and scheduling. A local CPU sample or disk read already in progress can run longer. The per-host remote response limit is 65,536 bytes. Results retain inventory order. A `local = true` inventory entry participates under its configured ID; an unlisted local machine is not automatically added to fleet.
 
 ## Tools and CLI
 
@@ -20,6 +20,7 @@ This is an on-demand snapshot, not a daemon, historical monitor, score, remediat
 | `check.list` | `{}` | Configured IDs in order; no host contact. Extra fields rejected. |
 | `check.status` | optional `scope`, optional `id` | CPU, memory, fixed disks and uptime snapshot. |
 | `check.ip` | optional `scope`, optional `id` | Public exit IP and DB-IP location; shares status input schema. |
+| `check.argus` | optional `view` | Fixed Windows overview or history. Use a Windows gateway target and a matching desktop companion. |
 
 For both status and IP, `{}` or `{"scope":"local"}` means local; `{"scope":"host","id":"example"}` selects a configured ID; `{"scope":"fleet"}` selects configured entries. Host requires an ID; ID without host scope, ID with local/fleet, reserved host ID `local`, unknown fields and unknown IDs are rejected. `check.ip` has no separately advertised output schema in `mcp.rs`; do not assume status fields apply to IP.
 

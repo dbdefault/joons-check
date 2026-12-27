@@ -4,15 +4,15 @@
 
 An on-demand, read-only Windows and Linux host snapshot module for AI clients and operators. Built in Rust (edition 2024) under the MIT license, JOONS Check collects CPU, memory, fixed-disk, and uptime counters locally via `sysinfo` and across configured hosts in parallel over system OpenSSH.
 
-No background daemon, historical database, dashboard, health scoring, automatic remediation, or arbitrary remote command execution. JOONS Check reports verified measurements; judgment stays with the operator or AI client.
+The core snapshot tools work on demand. An optional [Windows Argus integration](docs/argus.md) reads aggregate measurements and history from the running desktop app. Its companion runs for the lifetime of that app when a non-interactive collector needs it.
 
 ## Features
 
-For isolated Release checks only, `JOONS_CONTRACT_PROBE=1` makes `serve` accept only `{}`. List and status use bundled examples; IP returns an explicit unavailable report. No inventory, SSH, public IP lookup or host measurement is used. Do not enable this in production.
+For isolated Release checks only, `JOONS_CONTRACT_PROBE=1` makes `serve` accept only `{}`. List and status use bundled examples; IP and Argus return explicit unavailable reports. No inventory, SSH, public IP lookup or host measurement is used. Do not enable this in production.
 
 - **Standalone local snapshot**: `joons-check local --json` requires no configuration file.
 - **Parallel fleet collection**: queries up to 6 configured hosts concurrently over system OpenSSH with a 5.0s per-host deadline, 6.0s overall fleet budget, and 64 KiB per-host response limit. Deployments whose cold SSH connections take longer can raise both deadlines with `JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` (1000–120000 ms; invalid values fall back to the defaults).
-- **Read-only MCP server**: `joons-check serve` exposes three read-only tools (`check.list`, `check.status`, `check.ip`) over stdio with structured JSON output matching `schema/*.schema.json`.
+- **Read-only MCP server**: `joons-check serve` exposes four read-only tools (`check.list`, `check.status`, `check.ip`, `check.argus`) over stdio with structured JSON output.
 - **Zero-trust inventory boundary**: only aliases declared in the operator-owned TOML file can be queried; OpenSSH runs with `-n -T -x -a`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, and the fixed remote command `joons-check local --json`.
 
 ## Installation
@@ -116,6 +116,7 @@ Example MCP client configuration:
 | `check.list` | Yes | [list-input.schema.json](schema/list-input.schema.json) | [list-output.schema.json](schema/list-output.schema.json) |
 | `check.status` | Yes | [status-input.schema.json](schema/status-input.schema.json) | [status-output.schema.json](schema/status-output.schema.json) |
 | `check.ip` | Yes | [status-input.schema.json](schema/status-input.schema.json) | Measured public egress IP and available geolocation for each selected host. See [IP check](#ip-check). |
+| `check.argus` | Yes | [argus-input.schema.json](schema/argus-input.schema.json) | [Windows aggregate counters and history](docs/argus.md) |
 
 Example `check.status` arguments:
 - `{}` or `{"scope": "local"}` — local machine snapshot

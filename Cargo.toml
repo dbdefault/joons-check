@@ -3,6 +3,7 @@ name = "joons-check"
 version = "0.1.0+261218"
 edition = "2024"
 publish = false
+default-run = "joons-check"
 license = "MIT"
 repository = "https://github.com/dbdefault/joons-check"
 description = "JOONS 3.0 read-only Windows and Linux host snapshot module"
@@ -18,10 +19,17 @@ serde_json = "1"
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-tokio = { version = "1", features = ["rt-multi-thread", "rt", "macros", "process", "time", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "rt", "macros", "process", "time", "io-util", "sync", "net"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading",
+    "Win32_System_RemoteDesktop",
+] }
 
 [dev-dependencies]
 assert_cmd = "2"
