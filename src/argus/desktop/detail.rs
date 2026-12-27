@@ -168,8 +168,9 @@ async fn fetch(q: &Query) -> Result<Report, ErrorCode> {
 
 pub(in crate::argus) async fn read(q: Query) -> Report {
     let fail = |e| Report::unavailable(q.operation, e);
-    let Ok(app) = installed_app() else {
-        return fail(ErrorCode::NotInstalled);
+    let app = match installed_app() {
+        Ok(app) => app,
+        Err(err) => return fail(super::bridge::program_error(err)),
     };
     let Ok(id) = session(std::process::id()) else {
         return fail(ErrorCode::Unavailable);

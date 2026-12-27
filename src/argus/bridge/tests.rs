@@ -101,3 +101,29 @@ async fn missing_program_is_not_an_empty_success() {
         ErrorCode::NotInstalled
     );
 }
+
+#[tokio::test]
+async fn missing_parent_or_directory_instead_of_program_is_not_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("absent").join("argus.exe");
+    let directory = root.path().join("argus.exe");
+    std::fs::create_dir(&directory).unwrap();
+    for app in [missing, directory] {
+        assert!(app.is_absolute());
+        assert_eq!(
+            query(&app, View::Overview).await.unwrap_err(),
+            ErrorCode::NotInstalled
+        );
+    }
+}
+
+#[test]
+fn inaccessible_program_and_missing_directory_are_distinct() {
+    for (kind, expected) in [
+        (io::ErrorKind::NotADirectory, ErrorCode::NotInstalled),
+        (io::ErrorKind::PermissionDenied, ErrorCode::AccessDenied),
+        (io::ErrorKind::Other, ErrorCode::Unavailable),
+    ] {
+        assert_eq!(program_error(kind.into()), expected);
+    }
+}

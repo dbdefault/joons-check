@@ -56,9 +56,7 @@ fn endpoint(view: View) -> &'static str {
 fn installed_app() -> io::Result<PathBuf> {
     let dir = std::env::var_os("ProgramFiles").ok_or(io::ErrorKind::NotFound)?;
     let path = PathBuf::from(dir).join("Argus").join("argus.exe");
-    if !path.is_absolute() || !path.is_file() {
-        return Err(io::ErrorKind::NotFound.into());
-    }
+    bridge::check_program(&path)?;
     Ok(path)
 }
 
@@ -311,7 +309,7 @@ async fn receive(view: View) -> Result<Data, ErrorCode> {
 }
 
 pub(super) async fn read(view: View) -> Result<Data, ErrorCode> {
-    let app = installed_app().map_err(|_| ErrorCode::NotInstalled)?;
+    let app = installed_app().map_err(bridge::program_error)?;
     if session(std::process::id()).map_err(|_| ErrorCode::Unavailable)? != 0 {
         return bridge::query(&app, view).await;
     }

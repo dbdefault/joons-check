@@ -3,7 +3,7 @@
 use super::{Data, ErrorCode, History, Metric, Overview, View};
 use ErrorCode::InvalidReply;
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{io, path::Path, process::Stdio, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -35,7 +35,25 @@ pub(super) async fn query(app: &Path, view: View) -> Result<Data> {
     aggregate(&body, view)
 }
 
+pub(super) fn check_program(app: &Path) -> io::Result<()> {
+    if !app.is_absolute() || !app.symlink_metadata()?.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(())
+}
+
+pub(super) fn program_error(err: io::Error) -> ErrorCode {
+    match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => ErrorCode::NotInstalled,
+        io::ErrorKind::PermissionDenied => ErrorCode::AccessDenied,
+        _ => ErrorCode::Unavailable,
+    }
+}
+
 pub(super) async fn exchange(app: &Path, call: Value) -> Result<Value> {
+    // Windows can report an invalid working directory before looking up
+    // the executable. Validate both before spawning, including direct calls.
+    check_program(app).map_err(program_error)?;
     tokio::time::timeout(Duration::from_secs(12), async {
         let calls=[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":PROTOCOL,"capabilities":{},"clientInfo":{"name":"JOONS-Check","version":crate::REVISION}}}),
@@ -47,11 +65,7 @@ pub(super) async fn exchange(app: &Path, call: Value) -> Result<Value> {
             .current_dir(app.parent().ok_or(ErrorCode::NotInstalled)?)
             .kill_on_drop(true)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().map_err(|e| match e.kind(){
-                std::io::ErrorKind::NotFound => ErrorCode::NotInstalled,
-                std::io::ErrorKind::PermissionDenied=>ErrorCode::AccessDenied,
-                _=>ErrorCode::Unavailable
-            })?;
+            .spawn().map_err(program_error)?;
         let mut stdin=child.stdin.take().ok_or(ErrorCode::Unavailable)?;
         for call in calls {
             stdin.write_all(format!("{call}\n").as_bytes()).await.map_err(|_| ErrorCode::Unavailable)?;
