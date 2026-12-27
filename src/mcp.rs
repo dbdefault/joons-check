@@ -86,7 +86,7 @@ impl CheckServer {
 
         let mut ip_tool = Tool::new(
             "check.ip",
-            "Contact an external IP echo service with curl -4 and report public IPv4, country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet covers configured entries only, including this machine when marked local. Check results[].state before using an exit measurement. Even state=ok can have zone=unknown. Keep the IPv4 measurement and only select a regional search route for an explicit china or global zone. procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
+            "Contact an external IP echo service with curl -4 and report public IPv4, country/city (DB-IP Lite) and china/global zone for local, named or fleet hosts. Fleet covers configured entries only, including this machine when marked local. Check results[].state before using an exit measurement. Inspect failure_phase and error_code on failures. http_status is present only for a measured HTTP error. SSH access, echo HTTP status and local geolocation are separate from search success. Even state=ok can have zone=unknown. Keep the IPv4 measurement and only select a regional search route for an explicit china or global zone. procedure: search.guide. Remember fleet result ~60s instead of re-checking every call.",
             parse_schema_object(STATUS_INPUT_SCHEMA),
         );
         ip_tool.output_schema = Some(Arc::clone(&IP_OUTPUT_SCHEMA));

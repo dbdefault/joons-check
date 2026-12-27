@@ -167,6 +167,30 @@ MIT — see [LICENSE](LICENSE).
 
 The default `joons-check ip --json` remains compatible with strict v1 SSH peers. Use `joons-check ip --json --with-observed-at` or the MCP `check.ip` tool for available observation timestamps. Rows from an older peer may have no observation time; missing times are not inferred.
 
+### IP failure diagnostics
+
+Inspect each `check.ip` result independently. On failure, the MCP row
+includes `failure_phase` and `error_code` next to the existing `error`.
+An observed HTTP rejection also includes `http_status`. These fields are
+available in the human CLI as phase, code and error text. The JSON CLI
+retains the strict v1 wire format for older collectors. A successful
+search and a successful exit measurement are independent observations.
+
+| Symptom | Where to check |
+| --- | --- |
+| `QUEUE` | The fleet budget expired before the check could start. |
+| `SSH_AUTH` or `HOST_KEY` | Review the configured identity or host key with the operator. |
+| `REMOTE_COMMAND` or `REMOTE_RESPONSE` | Check the authorized collector command and its single local v1 response. |
+| `IP_ECHO_DNS`, `IP_ECHO_CONNECT` or `IP_ECHO_TLS` | Check name resolution, connectivity or certificate validation on the measured host. |
+| `IP_ECHO_HTTP` | The external service returned an HTTP error. Older collectors may report curl exit 22 without a status number. |
+| `GEOLOCATION` | Keep the measured IP. Check the local MMDB before inferring a region. |
+
+A timeout reports the last observed SSH milestone if available. `UNKNOWN`
+means that no reliable milestone was recorded. A local entry in a named
+or fleet check is subject to the per-host timeout and the remaining fleet
+budget. The echo request uses a fixed URL with curl startup files disabled.
+The results omit raw SSH diagnostics, HTTP headers and response bodies.
+
 ### Status failure diagnostics
 
 The human CLI and a supplemental MCP text block report the last SSH

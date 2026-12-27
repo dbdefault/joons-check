@@ -18,7 +18,7 @@ pub const MAX_CONCURRENCY: usize = 6;
 pub const HOST_TIMEOUT: Duration = Duration::from_millis(5000);
 pub const FLEET_BUDGET: Duration = Duration::from_millis(6000);
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
-pub const MAX_STDERR_BYTES: usize = 8_192;
+pub const MAX_STDERR_BYTES: usize = 65_536;
 pub const FIXED_REMOTE_COMMAND: &str = "joons-check local --json";
 pub const IP_REMOTE_COMMAND: &str = "joons-check ip --json";
 
@@ -75,9 +75,9 @@ fn build_ssh_command_for(opts: &RunnerOptions, ssh_alias: &str, remote_command: 
         .kill_on_drop(true);
 
     if opts.use_openssh_flags {
-        if remote_command == FIXED_REMOTE_COMMAND {
-            cmd.arg("-v");
-        }
+        // Capture a bounded set of SSH milestones for status and IP checks.
+        // No diagnostic text is returned to callers or written to the log.
+        cmd.arg("-v");
         // SSH connection reuse: ControlMaster is not supported by Windows OpenSSH,
         // so enable it only on Unix. Failure falls back to a plain connection.
         #[cfg(not(windows))]
@@ -325,6 +325,30 @@ fn ssh_phase(errors: &[u8], has_output: bool) -> &'static str {
     phase
 }
 
+fn exit_diagnostic(status: Option<i32>, capture: &Capture) -> (HostErrorCode, &'static str) {
+    // Debug lines contain configuration and connection milestones, not
+    // failure reasons. Classify only the non-debug diagnostic text.
+    let diagnostic = String::from_utf8_lossy(&capture.stderr)
+        .lines()
+        .filter(|line| !line.starts_with("debug"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let code = classify_nonzero_exit(status, &diagnostic);
+    let progress = ssh_phase(&capture.stderr, !capture.stdout.is_empty());
+    let phase = match code {
+        HostErrorCode::AccessDenied
+            if status == Some(126) || matches!(progress, "REMOTE_COMMAND" | "RESPONSE_STARTED") =>
+        {
+            "REMOTE_COMMAND"
+        }
+        HostErrorCode::AccessDenied => "SSH_AUTH",
+        HostErrorCode::HostKeyRejected => "HOST_KEY",
+        HostErrorCode::CollectorMissing => "REMOTE_COMMAND",
+        _ => progress,
+    };
+    (code, phase)
+}
+
 /// Queries one remote host over OpenSSH within the given deadline.
 pub async fn collect_remote_host(
     host: &HostConfig,
@@ -348,7 +372,7 @@ pub async fn collect_remote_host(
 
     let mut captured = Capture::default();
     match captured
-        .wait(child, deadline, opts.max_response_bytes, 65_536)
+        .wait(child, deadline, opts.max_response_bytes, MAX_STDERR_BYTES)
         .await
     {
         Err(CaptureError::Deadline) => {
@@ -374,13 +398,7 @@ pub async fn collect_remote_host(
             if status.success() {
                 parse_and_validate_remote_response(&host.id, elapsed_ms, &captured.stdout)
             } else {
-                let stderr_text = String::from_utf8_lossy(&captured.stderr);
-                let safe_lines = stderr_text
-                    .lines()
-                    .filter(|s| !s.starts_with("debug"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let code = classify_nonzero_exit(status.code(), &safe_lines);
+                let (code, phase) = exit_diagnostic(status.code(), &captured);
                 tracing::debug!(
                     host = %host.id,
                     exit_code = ?status.code(),
@@ -389,12 +407,7 @@ pub async fn collect_remote_host(
                 );
                 {
                     let mut r = HostReport::error(&host.id, elapsed_ms, code);
-                    r.failure_phase = Some(match code {
-                        HostErrorCode::AccessDenied => "SSH_AUTH",
-                        HostErrorCode::HostKeyRejected => "HOST_KEY",
-                        HostErrorCode::CollectorMissing => "REMOTE_COMMAND",
-                        _ => ssh_phase(&captured.stderr, !captured.stdout.is_empty()),
-                    });
+                    r.failure_phase = Some(phase);
                     r
                 }
             }
@@ -494,16 +507,11 @@ pub async fn collect_remote_ip(
     deadline: Duration,
 ) -> IpReport {
     let started = Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
+    let fail = |phase: &str, code: &str| IpReport::error(&host.id, elapsed(), code).at(phase, code);
     let mut cmd = build_ssh_command_for(opts, &host.ssh_alias, IP_REMOTE_COMMAND);
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return IpReport::error(
-                &host.id,
-                started.elapsed().as_millis() as u64,
-                format!("ssh spawn failed: {e}"),
-            );
-        }
+    let Ok(child) = cmd.spawn() else {
+        return fail("SSH_SPAWN", "TRANSPORT_FAILED");
     };
     let mut captured = Capture::default();
     match captured
@@ -511,46 +519,60 @@ pub async fn collect_remote_ip(
         .await
     {
         Err(CaptureError::Deadline) => {
-            let mut r = IpReport::error(
-                &host.id,
-                started.elapsed().as_millis() as u64,
+            let mut report = fail(
+                ssh_phase(&captured.stderr, !captured.stdout.is_empty()),
                 "DEADLINE_EXCEEDED",
             );
-            r.state = "timeout".to_string();
-            r
+            report.state = "timeout".into();
+            report
         }
-        Err(CaptureError::Io(e)) => IpReport::error(
-            &host.id,
-            started.elapsed().as_millis() as u64,
-            format!("ssh I/O error: {e}"),
-        ),
-        Err(CaptureError::OutputLimit) => IpReport::error(
-            &host.id,
-            started.elapsed().as_millis() as u64,
-            "OUTPUT_LIMIT",
-        ),
-        Ok(status) => {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            if !status.success() {
-                let code = classify_nonzero_exit(
-                    status.code(),
-                    &String::from_utf8_lossy(&captured.stderr),
-                );
-                return IpReport::error(&host.id, elapsed_ms, code.as_str());
+        Err(CaptureError::Io(_)) => fail("SSH_IO", "TRANSPORT_FAILED"),
+        Err(CaptureError::OutputLimit) => fail("REMOTE_RESPONSE", "OUTPUT_LIMIT"),
+        Ok(status) if !status.success() => {
+            let (code, phase) = exit_diagnostic(status.code(), &captured);
+            fail(phase, code.as_str())
+        }
+        Ok(_) => {
+            let invalid = || fail("REMOTE_RESPONSE", "INVALID_RESPONSE");
+            let Ok(env) = serde_json::from_slice::<IpOutput>(&captured.stdout) else {
+                return invalid();
+            };
+            if env.schema_version != SCHEMA_VERSION
+                || env.scope != Scope::Local
+                || env.results.len() != 1
+            {
+                return invalid();
             }
-            match serde_json::from_slice::<IpOutput>(&captured.stdout) {
-                Ok(env)
-                    if env.schema_version == SCHEMA_VERSION
-                        && env.scope == Scope::Local
-                        && env.results.len() == 1 =>
-                {
-                    let mut report = env.results.into_iter().next().unwrap();
-                    report.id = host.id.clone();
-                    report.elapsed_ms = elapsed_ms;
-                    report
-                }
-                _ => IpReport::error(&host.id, elapsed_ms, "INVALID_RESPONSE"),
+            let mut report = env.results.into_iter().next().unwrap();
+            // Do not accept a peer's diagnosis of our connection or an
+            // unmeasured address represented as a successful result.
+            if report.failure_phase.is_some()
+                || report.error_code.is_some()
+                || report.http_status.is_some()
+                || !report.valid_measurement()
+            {
+                return invalid();
             }
+            report.id = host.id.clone();
+            report.elapsed_ms = elapsed();
+            report.measurement()
+        }
+    }
+}
+
+async fn bounded_local_ip(id: &str, deadline: Duration) -> IpReport {
+    let started = Instant::now();
+    match tokio::time::timeout(deadline, collect_local_ip_report(id)).await {
+        Ok(row) => row,
+        Err(_) => {
+            let mut row = IpReport::error(
+                id,
+                started.elapsed().as_millis() as u64,
+                "DEADLINE_EXCEEDED",
+            )
+            .at("IP_ECHO", "DEADLINE_EXCEEDED");
+            row.state = "timeout".into();
+            row
         }
     }
 }
@@ -558,7 +580,7 @@ pub async fn collect_remote_ip(
 pub async fn collect_host_ip(host: &HostConfig, opts: &RunnerOptions) -> IpOutput {
     let started = Instant::now();
     let report = if host.local {
-        collect_local_ip_report(&host.id).await
+        bounded_local_ip(&host.id, opts.host_timeout).await
     } else {
         collect_remote_ip(host, opts, opts.host_timeout).await
     };
@@ -584,16 +606,22 @@ pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpO
             tokio::spawn(async move {
                 let now = Instant::now();
                 if now >= fleet_deadline {
-                    return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED");
+                    return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED")
+                        .at("QUEUE", "BUDGET_EXHAUSTED");
                 }
                 let remaining = fleet_deadline.saturating_duration_since(now);
                 let permit = match tokio::time::timeout(remaining, sem.acquire_owned()).await {
                     Ok(Ok(p)) => p,
-                    _ => return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED"),
+                    _ => {
+                        return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED")
+                            .at("QUEUE", "BUDGET_EXHAUSTED");
+                    }
                 };
                 let remaining = fleet_deadline.saturating_duration_since(Instant::now());
-                let report = if host.local {
-                    collect_local_ip_report(&host.id).await
+                let report = if remaining.is_zero() {
+                    IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED").at("QUEUE", "BUDGET_EXHAUSTED")
+                } else if host.local {
+                    bounded_local_ip(&host.id, opts.host_timeout.min(remaining)).await
                 } else {
                     collect_remote_ip(&host, &opts, opts.host_timeout.min(remaining)).await
                 };
@@ -606,11 +634,14 @@ pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpO
     for (host_id, handle) in handles {
         match handle.await {
             Ok(r) => results.push(r),
-            Err(_) => results.push(IpReport::error(
-                host_id,
-                started.elapsed().as_millis() as u64,
-                "COLLECTION_FAILED",
-            )),
+            Err(_) => results.push(
+                IpReport::error(
+                    host_id,
+                    started.elapsed().as_millis() as u64,
+                    "COLLECTION_FAILED",
+                )
+                .at("COLLECTOR", "COLLECTION_FAILED"),
+            ),
         }
     }
     IpOutput::new(Scope::Fleet, started.elapsed().as_millis() as u64, results)

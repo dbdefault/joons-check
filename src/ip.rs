@@ -39,6 +39,13 @@ pub struct IpReport {
     pub source: String,
     pub attribution: String,
     pub error: Option<String>,
+    /// MCP and human-readable CLI diagnostics. Omitted on the v1 SSH wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at_epoch_s: Option<u64>,
 }
@@ -60,11 +67,87 @@ impl IpReport {
             source: "dbip-city-lite".to_string(),
             attribution: ATTRIBUTION.to_string(),
             error: Some(error.into()),
+            failure_phase: None,
+            error_code: None,
+            http_status: None,
             observed_at_epoch_s: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
                 .map(|d| d.as_secs()),
         }
+    }
+    /// Stages come from the parent process, never the SSH peer or its stderr.
+    pub(crate) fn at(mut self, phase: &str, code: &str) -> Self {
+        self.failure_phase = Some(phase.into());
+        self.error_code = Some(code.into());
+        self
+    }
+
+    /// Older peers only send the original error string. Decode the known
+    /// collector messages after a successful RPC, without guessing from an
+    /// arbitrary error containing a status number or an SSH diagnostic.
+    pub(crate) fn measurement(mut self) -> Self {
+        let Some(reason) = self.error.as_deref() else {
+            return self;
+        };
+        if let Some(status) = reason.strip_prefix("echo HTTP ").and_then(http_status)
+            && !(200..300).contains(&status)
+        {
+            self.http_status = Some(status);
+            return self.at("IP_ECHO_HTTP", "HTTP_ERROR");
+        }
+        let code = reason
+            .strip_prefix("curl exited ")
+            .map(|v| v.strip_prefix("exit status: ").unwrap_or(v));
+        let (phase, error) = match (reason, code) {
+            (_, Some("6")) => ("IP_ECHO_DNS", "NAME_RESOLUTION_FAILED"),
+            (_, Some("7")) => ("IP_ECHO_CONNECT", "TRANSPORT_FAILED"),
+            (_, Some("22")) => ("IP_ECHO_HTTP", "HTTP_ERROR"),
+            (_, Some("35" | "51" | "60" | "77")) => ("IP_ECHO_TLS", "TLS_FAILED"),
+            ("curl timed out", _) | (_, Some("28")) => ("IP_ECHO", "DEADLINE_EXCEEDED"),
+            ("curl not found", _) => ("IP_ECHO", "EXECUTABLE_NOT_FOUND"),
+            ("echo service returned invalid IPv4", _) => ("IP_ECHO", "INVALID_RESPONSE"),
+            (s, _) if s.starts_with("curl ") => ("IP_ECHO", "ECHO_FAILED"),
+            (s, _) if s.starts_with("DB-IP Lite MMDB not installed") => {
+                ("GEOLOCATION", "MMDB_MISSING")
+            }
+            (s, _) if s.starts_with("MMDB open failed:") => ("GEOLOCATION", "MMDB_OPEN_FAILED"),
+            (s, _) if s.starts_with("MMDB lookup failed:") => ("GEOLOCATION", "MMDB_LOOKUP_FAILED"),
+            ("IP not found in DB-IP Lite database", _) => ("GEOLOCATION", "MMDB_NO_MATCH"),
+            _ => ("COLLECTOR", "COLLECTION_FAILED"),
+        };
+        self.at(phase, error)
+    }
+
+    pub(crate) fn valid_measurement(&self) -> bool {
+        let measured = self
+            .public_ip
+            .as_deref()
+            .is_some_and(|s| s.parse::<std::net::Ipv4Addr>().is_ok());
+        let failed = self.error.as_ref().is_some_and(|s| !s.trim().is_empty());
+        match self.state.as_str() {
+            "ok" => {
+                measured
+                    && self.error.is_none()
+                    && self.zone == zone_for(self.country_code.as_deref())
+            }
+            "partial" => {
+                measured && failed && self.zone == "unknown" && self.country_code.is_none()
+            }
+            "error" | "timeout" => {
+                self.public_ip.is_none()
+                    && failed
+                    && self.zone == "unknown"
+                    && self.country_code.is_none()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn clear_diagnostics(&mut self) {
+        self.failure_phase = None;
+        self.error_code = None;
+        self.http_status = None;
     }
 }
 
@@ -150,21 +233,70 @@ pub fn mmdb_candidates() -> Vec<PathBuf> {
     v
 }
 
+fn http_status(s: &str) -> Option<u16> {
+    if s.len() != 3 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok().filter(|status| (100..600).contains(status))
+}
+
 async fn public_ip() -> Result<IpAddr, String> {
+    // Keep curl's final HTTP status separate from the untrusted response.
+    // Do not return headers, response bodies, curl diagnostics or proxy details.
     let out = tokio::time::timeout(
         Duration::from_secs(5),
         crate::background_async("curl")
-            .args(["-4", "-fsS", "--max-time", "4", ECHO_URL])
+            .args([
+                "-q",
+                "-4",
+                "-fsS",
+                "--max-time",
+                "4",
+                "--max-filesize",
+                "1024",
+                "--write-out",
+                "\\nJOONS_HTTP:%{http_code}",
+                ECHO_URL,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
     )
     .await
     .map_err(|_| "curl timed out".to_string())?
-    .map_err(|e| format!("curl failed to run: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("curl exited {}", out.status));
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "curl not found".to_string()
+        } else {
+            "curl failed to run".to_string()
+        }
+    })?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body, status) = text
+        .trim_end()
+        .rsplit_once("\nJOONS_HTTP:")
+        .map(|(body, s)| (body, http_status(s)))
+        .unwrap_or_else(|| {
+            (
+                "",
+                text.trim()
+                    .strip_prefix("JOONS_HTTP:")
+                    .and_then(http_status),
+            )
+        });
+    if let Some(n) = status
+        && !(200..300).contains(&n)
+    {
+        return Err(format!("echo HTTP {n}"));
     }
-    parse_echo(&String::from_utf8_lossy(&out.stdout))
+    if !out.status.success() {
+        return Err(match out.status.code() {
+            Some(code) => format!("curl exited {code}"),
+            None => "curl terminated".to_string(),
+        });
+    }
+    parse_echo(if status.is_some() { body } else { &text })
 }
 
 fn parse_echo(text: &str) -> Result<IpAddr, String> {
@@ -216,7 +348,7 @@ pub async fn collect_local_ip(id: &str) -> IpOutput {
 
 pub(crate) async fn collect_local_ip_report(id: &str) -> IpReport {
     let started = Instant::now();
-    match public_ip().await {
+    let report = match public_ip().await {
         Err(e) => IpReport::error(id, started.elapsed().as_millis() as u64, e),
         Ok(ip) => {
             let mut report = IpReport::error(id, 0, "");
@@ -268,7 +400,8 @@ pub(crate) async fn collect_local_ip_report(id: &str) -> IpReport {
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             report
         }
-    }
+    };
+    report.measurement()
 }
 
 #[cfg(test)]
@@ -290,5 +423,57 @@ mod tests {
         assert_eq!(zone_for(Some("US")), "global");
         assert_eq!(zone_for(Some("KR")), "global");
         assert_eq!(zone_for(None), "unknown");
+    }
+
+    #[test]
+    fn collector_messages_do_not_imply_an_unobserved_http_status() {
+        for (message, phase, code) in [
+            ("curl exited exit status: 22", "IP_ECHO_HTTP", "HTTP_ERROR"),
+            ("curl exited 6", "IP_ECHO_DNS", "NAME_RESOLUTION_FAILED"),
+            ("curl exited 7", "IP_ECHO_CONNECT", "TRANSPORT_FAILED"),
+            ("curl exited 60", "IP_ECHO_TLS", "TLS_FAILED"),
+            ("curl not found", "IP_ECHO", "EXECUTABLE_NOT_FOUND"),
+            (
+                "DB-IP Lite MMDB not installed; fixture",
+                "GEOLOCATION",
+                "MMDB_MISSING",
+            ),
+            (
+                "IP not found in DB-IP Lite database",
+                "GEOLOCATION",
+                "MMDB_NO_MATCH",
+            ),
+            (
+                "MMDB lookup failed: HTTP 502",
+                "GEOLOCATION",
+                "MMDB_LOOKUP_FAILED",
+            ),
+            ("echo HTTP 403 extra", "COLLECTOR", "COLLECTION_FAILED"),
+            ("echo HTTP 200", "COLLECTOR", "COLLECTION_FAILED"),
+            ("echo HTTP 000", "COLLECTOR", "COLLECTION_FAILED"),
+            ("error: echo HTTP 403", "COLLECTOR", "COLLECTION_FAILED"),
+        ] {
+            let row = IpReport::error("fixture", 1, message).measurement();
+            assert_eq!(row.failure_phase.as_deref(), Some(phase), "{message}");
+            assert_eq!(row.error_code.as_deref(), Some(code), "{message}");
+            assert_eq!(row.http_status, None);
+        }
+    }
+
+    #[test]
+    fn remote_egress_requires_a_measurement_and_consistent_zone() {
+        let mut row = IpReport::error("worker", 1, "fixture");
+        assert!(row.valid_measurement());
+        row.state = "ok".into();
+        row.error = None;
+        assert!(!row.valid_measurement());
+        row.public_ip = Some("192.0.2.9".into());
+        assert!(row.valid_measurement());
+        row.country_code = Some("CN".into());
+        assert!(!row.valid_measurement());
+        row.zone = "china".into();
+        assert!(row.valid_measurement());
+        row.state = "partial".into();
+        assert!(!row.valid_measurement());
     }
 }

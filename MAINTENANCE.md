@@ -55,7 +55,17 @@ Unknown keys, duplicate IDs, `local` as ID, malformed IDs and invalid SSH aliase
 
 `JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` override the remote and queue budgets only for integers from 1000 to 120000; invalid values fall back. `RUST_LOG` controls stderr tracing. The remote collector must already be on the noninteractive remote PATH; authorization, verified host keys and existing SSH configuration belong to the operator.
 
-IP uses system `curl -4` against `https://icanhazip.com`, with a four-second curl limit and five-second wrapper, then the first existing DB-IP Lite MMDB candidate: nonempty `JOONS_DBIP_MMDB`, executable directory, `$HOME/.local/share/joons-check`, `%APPDATA%/joons-check`, then `/usr/local/share/joons-check` (all named `dbip-city-lite.mmdb`). The first existing file is used even if unreadable; no later candidate is tried in that case. DB-IP attribution is `IP geolocation by DB-IP (CC BY 4.0)`. `CN` maps to `china`, other known country codes to `global`, absent country to `unknown`. The measured exit is not the host's physical location.
+IP uses system `curl -q -4` against `https://icanhazip.com`, with a four-second curl limit and five-second wrapper, then the first existing DB-IP Lite MMDB candidate: nonempty `JOONS_DBIP_MMDB`, executable directory, `$HOME/.local/share/joons-check`, `%APPDATA%/joons-check`, then `/usr/local/share/joons-check` (all named `dbip-city-lite.mmdb`). The first existing file is used even if unreadable; no later candidate is tried in that case. DB-IP attribution is `IP geolocation by DB-IP (CC BY 4.0)`. `CN` maps to `china`, other known country codes to `global`, absent country to `unknown`. The measured exit is not the host's physical location.
+
+Named and fleet IP checks include local entries in the deadline calculation.
+If a slow echo consumes the remaining time, check the per-host timeout
+and fleet budget. Use `scope=host` with one known ID to avoid querying
+other devices. The echo code never enables SSH forwarding or changes
+known host settings. An SSH permission error after command dispatch is a
+`REMOTE_COMMAND` failure. An HTTP 403 returned by the IP echo service
+is an `IP_ECHO_HTTP` failure. Use the [failure table](README.md#ip-failure-diagnostics)
+to distinguish both from an unavailable location database. Do not infer
+search availability from the IP check.
 
 ## Failure tree and result interpretation
 
@@ -63,7 +73,7 @@ IP uses system `curl -4` against `https://icanhazip.com`, with a four-second cur
 * Status `partial` / `METRIC_UNAVAILABLE`: some metrics are null, not zero. `timeout` / `DEADLINE_EXCEEDED` means the collection deadline expired, not that the host is off. `BUDGET_EXHAUSTED` is a fleet scheduling/budget result.
 * `HOST_KEY_REJECTED` or `ACCESS_DENIED`: seek operator review of verified host keys or authorization; never disable checks. `TRANSPORT_FAILED` includes network/SSH failures; `COLLECTOR_MISSING` is reported only for recognizable missing-command evidence. Ambiguous nonzero exits may be `COLLECTION_FAILED`.
 * `INCOMPATIBLE_SCHEMA`, `INVALID_RESPONSE`, `OUTPUT_LIMIT`: compare remote collector revision, schema version, single-local-result envelope and 64 KiB limit; see `parse_and_validate_remote_response`. Do not relax validation to hide malformed output.
-* IP `error` means IP collection failed; `partial` can preserve a public IP while MMDB is absent, unreadable, lacks the IP, or lookup fails. `unknown` is not proof of global or China. IP reports use string `error` and `state`, not status `error_code`.
+* IP `error` means IP collection failed; `partial` can preserve a public IP while MMDB is absent, unreadable, lacks the IP, or lookup fails. `unknown` is not proof of global or China. The MCP result keeps `error` and `state` and adds `failure_phase`, `error_code` and a measured `http_status` when applicable. The CLI JSON retains the v1 fields.
 * Check successful rows independently even when other hosts fail. Results are observations at a point in time, not health or remediation decisions.
 
 ## Worked synthetic failure dialogues and repairs
@@ -112,7 +122,7 @@ Regression: use the mock-SSH fleet cases in [tests/cli_integration.rs](tests/cli
 For `{"name":"check.ip","arguments":{}}`, suppose an isolated mock returns the documentation-only IPv4 address `192.0.2.1` and no MMDB candidate exists. The source-shaped structured result is:
 
 ```json
-{"schema_version":1,"scope":"local","elapsed_ms":12,"results":[{"id":"local","elapsed_ms":12,"state":"partial","public_ip":"192.0.2.1","country_code":null,"country_name":null,"region":null,"city":null,"latitude":null,"longitude":null,"zone":"unknown","source":"dbip-city-lite","attribution":"IP geolocation by DB-IP (CC BY 4.0)","error":"DB-IP Lite MMDB not installed; download dbip-city-lite MMDB (CC BY 4.0) and set JOONS_DBIP_MMDB"}]}
+{"schema_version":1,"scope":"local","elapsed_ms":12,"results":[{"id":"local","elapsed_ms":12,"state":"partial","public_ip":"192.0.2.1","country_code":null,"country_name":null,"region":null,"city":null,"latitude":null,"longitude":null,"zone":"unknown","source":"dbip-city-lite","attribution":"IP geolocation by DB-IP (CC BY 4.0)","failure_phase":"GEOLOCATION","error_code":"MMDB_MISSING","error":"DB-IP Lite MMDB not installed; download dbip-city-lite MMDB (CC BY 4.0) and set JOONS_DBIP_MMDB"}]}
 ```
 
 Timings are illustrative. Trace: `collect_local_ip` obtains a parseable IP, then `mmdb_candidates` finds no existing file; the IP survives but no exit zone is inferred. The practical repair is for an authorized operator to provide an already obtained, appropriate DB-IP Lite database in a supported location or set `JOONS_DBIP_MMDB`; check earlier candidate precedence if an existing file cannot be opened. No download or installation is implied by this example. Regression-check missing, unreadable, lookup-miss and successful mock cases, ensuring `partial` remains distinct from a curl `error`; test `zone_for` for `CN`, another country, and no country. Never substitute physical host location for missing exit data.

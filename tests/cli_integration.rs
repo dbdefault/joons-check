@@ -294,6 +294,11 @@ EOF
     echo "Host key verification failed." >&2
     exit 255
     ;;
+  remote_denial)
+    echo "debug1: Sending command: joons-check local --json" >&2
+    echo "sh: joons-check: Permission denied" >&2
+    exit 126
+    ;;
   denied_alias)
     echo "Permission denied (publickey)." >&2
     exit 255
@@ -612,5 +617,30 @@ fn ip_local_scopes_preserve_report_and_timestamp_contract() {
                 assert!(out["elapsed_ms"].as_u64().unwrap() >= row["elapsed_ms"].as_u64().unwrap());
             }
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn access_denied_after_login_is_a_remote_command_failure() {
+    let tmp = TempDir::new().unwrap();
+    let opts = RunnerOptions {
+        ssh_program: create_mock_ssh(tmp.path()).into_os_string(),
+        use_openssh_flags: false,
+        ..Default::default()
+    };
+    for (alias, phase) in [
+        ("denied_alias", "SSH_AUTH"),
+        ("remote_denial", "REMOTE_COMMAND"),
+    ] {
+        let host = HostConfig {
+            id: "fixture".into(),
+            ssh_alias: alias.into(),
+            local: false,
+        };
+        let report =
+            joons_check::ssh::collect_remote_host(&host, &opts, Duration::from_secs(2)).await;
+        assert_eq!(report.error_code, Some(HostErrorCode::AccessDenied));
+        assert_eq!(report.failure_phase, Some(phase));
     }
 }
