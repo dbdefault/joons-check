@@ -21,6 +21,7 @@ The portable tools take on-demand snapshots. See [Argus](docs/argus.md) for the 
 | `check.status` | optional `scope`, optional `id` | CPU, memory, fixed disks and uptime snapshot. |
 | `check.ip` | optional `scope`, optional `id` | Public exit IP and DB-IP location; shares status input schema. |
 | `check.argus` | optional `view` | Fixed Windows overview or history. Use a Windows gateway target and a matching desktop companion. |
+| `check.argus_query` | optional `operation` and operation fields | Ten read-only Argus calls. Output can include program names and process IDs. [Parameters and privacy](docs/argus.md#detailed-reads) |
 
 For both status and IP, `{}` or `{"scope":"local"}` means local; `{"scope":"host","id":"example"}` selects a configured ID; `{"scope":"fleet"}` selects configured entries. Host requires an ID; ID without host scope, ID with local/fleet, reserved host ID `local`, unknown fields and unknown IDs are rejected. `check.ip` has no separately advertised output schema in `mcp.rs`; do not assume status fields apply to IP.
 

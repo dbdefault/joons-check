@@ -33,6 +33,11 @@
       "id": "check.argus",
       "category": "Systems/Monitoring",
       "description": "Read Windows Argus aggregate counters or bounded history without process details."
+    },
+    {
+      "id": "check.argus_query",
+      "category": "Systems/Monitoring",
+      "description": "Query ten read-only Argus operations on one Windows desktop. Detailed results can include local program names and process IDs."
     }
   ]
 }

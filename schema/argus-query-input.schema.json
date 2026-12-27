@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "operation": {
+      "type": "string",
+      "enum": ["get_overview", "list_processes", "get_process", "list_history_metrics", "get_history_series", "find_history_events", "get_history_processes", "get_history_moment", "list_services", "list_startup_items"],
+      "default": "get_overview",
+      "description": "One approved read. Use get_process with pid, get_history_moment with at_epoch_s, or get_history_series with keys. Omit fields for unrelated operations."
+    },
+    "pid": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Local process identifier for get_process only."},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum rows for processes, moments, events (up to 50), services or startup items. Defaults to 15, or 20 for events and 50 for services and startup items."},
+    "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "Zero-based first startup item. Service offset plus limit cannot exceed 300."},
+    "sort_by": {"type": "string", "enum":["cpu","memory","disk","network","gpu","cpuPeak"], "description":"Rank live or historical processes. cpuPeak is historical only."},
+    "by_name": {"type":"boolean","description":"Aggregate live processes by executable name."},
+    "name_contains": {"type":"string", "minLength":1,"maxLength":48,"pattern":"^[a-zA-Z0-9][a-zA-Z0-9._ -]{0,47}$", "description":"Filter live processes or services with a short application name."},
+    "state": {"type":"string", "enum":["all","running","stopped"], "description":"Service filter."},
+    "from_epoch_s": {"type":"integer","minimum":946684800,"maximum":4102444800,"description":"UTC Unix seconds for metrics, series, events and historical process rankings. Defaults to 24 hours before the end. Maximum interval is 30 days."},
+    "to_epoch_s": {"type":"integer","minimum":946684800,"maximum":4102444800,"description":"End of the range in UTC Unix seconds. Defaults to now."},
+    "at_epoch_s": {"type":"integer","minimum":946684800,"maximum":4102444800,"description":"UTC Unix seconds for one recorded moment."},
+    "keys": {"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[a-zA-Z][a-zA-Z0-9.]{0,31}$"},"description":"Metric keys from list_history_metrics for the same range. Device names are replaced by numbered aliases such as disk.0.active."},
+    "points": {"type":"integer","minimum":1,"maximum":200,"description":"Upper bound on the number of history buckets, default 60."}
+  }
+}

@@ -27,7 +27,8 @@ try:
     call(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                             "clientInfo": {"name": "check-test", "version": "1"}})
     call(None, "notifications/initialized", {})
-    tool, = [t for t in call(2, "tools/list", {})["tools"] if t["name"] == "check.argus"]
+    tools = call(2, "tools/list", {})["tools"]
+    tool, = [t for t in tools if t["name"] == "check.argus"]
     schema = tool["outputSchema"]
     Validator.check_schema(schema)
     validate = Validator(schema)
@@ -45,6 +46,23 @@ try:
                    cpu_percent={"mean": [1], "max": [2]}, gpu_percent=None,
                    memory_used_mib=None, memory_total_mib=None)
     validate.validate(dict(schema_version=1, view="history_1h", state="ok", data={"history": history}))
+    detail, = [t for t in tools if t["name"] == "check.argus_query"]
+    for key in ("inputSchema", "outputSchema"):
+        Validator.check_schema(detail[key])
+    query = Validator(detail["inputSchema"])
+    assert query.is_valid({"operation": "get_history_series", "keys": ["cpu", "gpu.0.util"]})
+    for invalid in ({"operation": "shell"}, {"command": "not-a-read"},
+                    {"keys": ["cpu", "cpu"]}, {"name_contains": "path/file"},
+                    {"offset": -1}, {"points": 201}, {"pid": 4294967296}):
+        assert not query.is_valid(invalid)
+    result = Validator(detail["outputSchema"])
+    probe = call(4, "tools/call", {"name": "check.argus_query", "arguments": {}})
+    result.validate(probe["structuredContent"])
+    assert probe["structuredContent"]["error_code"] == "ISOLATED_PROBE"
+    ok = dict(schema_version=1, operation="list_services", state="ok",
+              data={"services": dict(total=0, running=0, matched=0, offset=0, services=[])})
+    result.validate(ok)
+    assert not result.is_valid({**ok, "data": {"command": {}}})
     print("Argus contract passed offline")
 finally:
     p.stdin.close()

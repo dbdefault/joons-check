@@ -4,7 +4,7 @@
 
 An on-demand, read-only Windows and Linux host snapshot module for AI clients and operators. Built in Rust (edition 2024) under the MIT license, JOONS Check collects CPU, memory, fixed-disk, and uptime counters locally via `sysinfo` and across configured hosts in parallel over system OpenSSH.
 
-The core snapshot tools work on demand. An optional [Windows Argus integration](docs/argus.md) reads aggregate measurements and history from the running desktop app. Its companion runs for the lifetime of that app when a non-interactive collector needs it.
+The core snapshot tools work on demand. An optional [Windows Argus integration](docs/argus.md) offers aggregate measurements and history through `check.argus` and ten detailed read-only operations through `check.argus_query`. Detailed reads may include application names and process IDs. Its companion runs for the lifetime of that app when a non-interactive collector needs it.
 
 ## Features
 

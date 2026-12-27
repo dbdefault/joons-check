@@ -12,6 +12,7 @@ mod bridge;
 mod desktop;
 #[cfg(any(windows, test))]
 mod image;
+pub(crate) mod query;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

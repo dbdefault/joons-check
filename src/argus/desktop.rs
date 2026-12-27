@@ -1,7 +1,9 @@
-//! Private, machine-local numeric views. Each view has an outbound-only
-//! endpoint; a reader cannot send the companion a command, path or payload.
+//! Private aggregate endpoints are outbound only. Detailed reads use
+//! a separate channel with restricted data writes and mutual image checks.
 //! The Argus pipe is never opened, proxied or reconfigured by this code.
+mod detail;
 use super::{Data, ErrorCode, Reading, View, bridge, report};
+pub(super) use detail::read as detail;
 use std::ffi::{OsString, c_void};
 use std::io;
 use std::os::windows::{
@@ -155,12 +157,18 @@ fn verified_process(pid: u32, expected: &Path, monitor: bool) -> io::Result<Owne
 }
 
 fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-    // Protected ACL. The desktop owner creates the instances. Local system
-    // and local administrators can read only the numeric answer. There is
-    // no grant to other accounts, the network or anonymous users.
-    let sddl: Vec<u16> = "D:P(A;;GA;;;OW)(A;;GR;;;SY)(A;;GR;;;BA)\0"
-        .encode_utf16()
-        .collect();
+    make_pipe(name, first, false)
+}
+
+fn make_pipe(name: &str, first: bool, detail: bool) -> io::Result<NamedPipeServer> {
+    // Only the owner may create instances. System and local administrators
+    // can read. Detail requests add FILE_WRITE_DATA without FILE_APPEND_DATA.
+    let rights = if detail {
+        "D:P(A;;GA;;;OW)(A;;0x12008b;;;SY)(A;;0x12008b;;;BA)\0"
+    } else {
+        "D:P(A;;GA;;;OW)(A;;GR;;;SY)(A;;GR;;;BA)\0"
+    };
+    let sddl: Vec<u16> = rights.encode_utf16().collect();
     let mut sd = std::ptr::null_mut();
     // SAFETY: terminated UTF-16 input, valid output pointer, optional size omitted.
     if unsafe {
@@ -183,7 +191,7 @@ fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     // Windows copies the descriptor. Free the allocation on either result.
     unsafe {
         let pipe = ServerOptions::new()
-            .access_inbound(false)
+            .access_inbound(detail)
             .access_outbound(true)
             .first_pipe_instance(first)
             .reject_remote_clients(true)
@@ -245,6 +253,7 @@ pub(super) async fn serve(pid: u32) -> io::Result<()> {
             limit.clone(),
         ));
     }
+    detail::start(&mut work, &app, limit)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("argus-lifetime".into())

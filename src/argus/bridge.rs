@@ -31,11 +31,16 @@ fn params(view: View, now: OffsetDateTime) -> Result<Value> {
 }
 
 pub(super) async fn query(app: &Path, view: View) -> Result<Data> {
+    let body = exchange(app, params(view, OffsetDateTime::now_utc())?).await?;
+    aggregate(&body, view)
+}
+
+pub(super) async fn exchange(app: &Path, call: Value) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(12), async {
         let calls=[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":PROTOCOL,"capabilities":{},"clientInfo":{"name":"JOONS-Check","version":crate::REVISION}}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params(view,OffsetDateTime::now_utc())?}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":call}),
         ];
         let mut child=crate::background_async(app)
             .arg("--mcp")
@@ -56,7 +61,7 @@ pub(super) async fn query(app: &Path, view: View) -> Result<Data> {
         child.stdout.take().ok_or(ErrorCode::Unavailable)?.take((LIMIT+1)as u64).read_to_end(&mut raw).await.map_err(|_|ErrorCode::Unavailable)?;
         if raw.len()>LIMIT {return Err(InvalidReply)}
         if !child.wait().await.map_err(|_|ErrorCode::Unavailable)?.success(){return Err(ErrorCode::Unavailable)}
-        decode(&raw,view)
+        decode_body(&raw)
     }).await.map_err(|_|ErrorCode::Timeout)?
 }
 
@@ -67,6 +72,8 @@ fn failure(s: &str) -> ErrorCode {
         ("Argus is busy", ErrorCode::Busy),
         ("Argus did not answer", ErrorCode::AccessDenied),
         ("Nothing was recorded", ErrorCode::NoHistory),
+        ("History is not available", ErrorCode::NoHistory),
+        ("Nothing recorded", ErrorCode::NoHistory),
         ("No such metrics in this range", ErrorCode::NoHistory),
     ] {
         if s.starts_with(prefix) {
@@ -76,7 +83,12 @@ fn failure(s: &str) -> ErrorCode {
     ErrorCode::Unavailable
 }
 
+#[cfg(test)]
 fn decode(raw: &[u8], view: View) -> Result<Data> {
+    aggregate(&decode_body(raw)?, view)
+}
+
+fn decode_body(raw: &[u8]) -> Result<Value> {
     if raw.len() > LIMIT {
         return Err(InvalidReply);
     }
@@ -111,10 +123,17 @@ fn decode(raw: &[u8], view: View) -> Result<Data> {
         return Err(failure(text));
     }
     let body: Value = serde_json::from_str(text).map_err(|_| InvalidReply)?;
+    if !body.is_object() {
+        return Err(InvalidReply);
+    }
+    Ok(body)
+}
+
+fn aggregate(body: &Value, view: View) -> Result<Data> {
     if view == View::Overview {
-        overview(&body).map(Data::Overview)
+        overview(body).map(Data::Overview)
     } else {
-        history(&body).map(Box::new).map(Data::History)
+        history(body).map(Box::new).map(Data::History)
     }
 }
 
@@ -128,7 +147,7 @@ fn count(v: &Value) -> Result<u32> {
         .and_then(|v| u32::try_from(v).ok())
         .ok_or(InvalidReply)
 }
-fn timestamp(v: &Value) -> Result<i64> {
+pub(super) fn timestamp(v: &Value) -> Result<i64> {
     OffsetDateTime::parse(v.as_str().ok_or(InvalidReply)?, &Rfc3339)
         .map(|dt| dt.unix_timestamp())
         .map_err(|_| InvalidReply)
@@ -136,7 +155,7 @@ fn timestamp(v: &Value) -> Result<i64> {
 fn maybe_time(v: &Value) -> Result<Option<i64>> {
     (!v.is_null()).then(|| timestamp(v)).transpose()
 }
-fn overview(b: &Value) -> Result<Overview> {
+pub(super) fn overview(b: &Value) -> Result<Overview> {
     let cpu = &b["cpu"];
     let mem = &b["memory"];
     let h = &b["history"];

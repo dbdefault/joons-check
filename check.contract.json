@@ -61,6 +61,11 @@
       "tool": "check.argus",
       "arguments": {},
       "expected": {"schema_version": 1, "view": "overview", "state": "unavailable", "error_code": "ISOLATED_PROBE"}
+    },
+    {
+      "tool": "check.argus_query",
+      "arguments": {},
+      "expected": {"schema_version": 1, "operation": "get_overview", "state": "unavailable", "error_code": "ISOLATED_PROBE"}
     }
   ]
 }
