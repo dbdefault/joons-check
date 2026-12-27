@@ -5,20 +5,19 @@ Use `check.argus` for current totals and recorded trends on one selected Windows
 ## Operator setup
 
 1. Install a verified [Argus release](https://github.com/Ray-lea/Argus/releases/tag/v0.9.2) in its standard Program Files location. Keep the installed executable and Check binaries in directories protected against modification by other users.
-2. Start Argus as the normal signed-in user. Enable [Allow AI clients](https://github.com/Ray-lea/Argus/blob/v0.9.2/docs-en/guide/settings/ai-access.md). This enables local read-only clients in that user’s desktop session. Check never changes this setting. History relies on the user’s recording and retention choices.
+2. Open Argus from the signed-in desktop. Keep Check and its desktop companion unprivileged. Enable [Allow AI clients](https://github.com/Ray-lea/Argus/blob/v0.9.2/docs-en/guide/settings/ai-access.md). This enables local read-only clients in that user’s desktop session. Check never changes this setting. History relies on the user’s recording and retention choices.
 3. For a local interactive Check client, query directly. For a session-zero caller, build and verify the Windows package with `joons-release ci --contract check.contract.json --include-bin joons-argus-session`. Install the two verified executables together. In the same interactive session as Argus, start the companion once for the current Argus process.
 
 ```powershell
 $session = (Get-Process -Id $PID).SessionId
-$app = Get-Process -Name argus | Where-Object {
-    $_.SessionId -eq $session -and $_.Path -eq (Join-Path $env:ProgramFiles 'Argus\argus.exe')
-}
+$app = Get-Process -Name argus,argus-admin -ErrorAction SilentlyContinue |
+    Where-Object { $_.SessionId -eq $session }
 if ($session -gt 0 -and @($app).Count -eq 1) {
     Start-Process -FilePath (Join-Path $PWD 'joons-argus-session.exe') -ArgumentList ([string]$app.Id)
 }
 ```
 
-The companion checks the image and session, reads only when asked and exits when the monitored process ends. Restart the companion after reopening Argus. This setup registers no scheduled task, startup entry, driver, privileged service or network listener. The Windows Task Manager remains available. To disable the integration, turn off AI access and exit Argus. Remove the companion after it exits, and restore the previous Check package if needed.
+The companion checks the image and session, reads only when asked and exits when the monitored process ends. If the operator already enabled Argus administrator mode, the companion can monitor Argus's protected desktop copy. Its path must identify the current account under the official runtime directory. Each component must be free of reparse points and the file must match the installed Argus executable byte for byte. The monitor accepts neither the service nor another user's copy. All reads still use the regular installed client, without elevation. Restart the companion after reopening Argus. This setup registers no scheduled task, startup entry, driver, privileged service or network listener. Check leaves the user's Task Manager and sensor settings unchanged. To disable the integration, turn off AI access and exit Argus. Remove the companion after it exits, and restore the previous Check package if needed.
 
 ## Calls
 

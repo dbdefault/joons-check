@@ -69,6 +69,64 @@ fn session(pid: u32) -> io::Result<u32> {
     Ok(id)
 }
 
+/// Query the desktop companion's own account only. The value is used to
+/// select one protected Argus runtime directory, never logged or exported.
+fn current_account() -> io::Result<String> {
+    use windows_sys::Win32::{
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, SECURITY_MAX_SID_SIZE,
+            TOKEN_QUERY, TOKEN_USER, TokenUser,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    #[repr(C)]
+    struct Owner {
+        info: TOKEN_USER,
+        _sid_bytes: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: the caller owns the returned handle. Query its own identity.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the token handle is valid and this is its sole owner.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut data = Owner {
+        info: TOKEN_USER::default(),
+        _sid_bytes: [0; SECURITY_MAX_SID_SIZE as usize],
+    };
+    let mut length = 0;
+    // SAFETY: the aligned buffer includes the token user and its variable SID.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            (&raw mut data).cast(),
+            std::mem::size_of::<Owner>() as u32,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut text = std::ptr::null_mut();
+    // SAFETY: data remains in scope and the SID is supplied by Windows.
+    if unsafe { ConvertSidToStringSidW(data.info.User.Sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the returned string is NUL-terminated and allocated by LocalAlloc.
+    let name = unsafe {
+        let mut count = 0;
+        while *text.add(count) != 0 {
+            count += 1;
+        }
+        let value = String::from_utf16(std::slice::from_raw_parts(text, count));
+        LocalFree(text.cast());
+        value
+    };
+    name.map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
 fn verified_process(pid: u32, expected: &Path, monitor: bool) -> io::Result<OwnedHandle> {
     let access = PROCESS_QUERY_LIMITED_INFORMATION | if monitor { PROCESS_SYNCHRONIZE } else { 0 };
     // SAFETY: no handle inheritance. OpenProcess returns null on failure.
@@ -88,7 +146,9 @@ fn verified_process(pid: u32, expected: &Path, monitor: bool) -> io::Result<Owne
         return Err(io::Error::last_os_error());
     }
     let file = PathBuf::from(OsString::from_wide(&buffer[..size as usize]));
-    if std::fs::canonicalize(file)? != std::fs::canonicalize(expected)? {
+    if std::fs::canonicalize(&file)? != std::fs::canonicalize(expected)?
+        && (!monitor || !super::image::accepts_admin_copy(expected, &file, &current_account()?)?)
+    {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(handle)
@@ -280,6 +340,16 @@ mod tests {
             listener = next;
             assert_eq!(client.read_u32_le().await.unwrap(), cycle);
         }
+    }
+    #[test]
+    fn own_account_is_a_single_sid_directory() {
+        let account = current_account().unwrap();
+        assert!(account.starts_with("S-1-"));
+        assert!(
+            account[4..]
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+        );
     }
     #[test]
     fn image_verification_rejects_an_unrelated_program() {

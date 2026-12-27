@@ -10,6 +10,8 @@ use serde_json::{Map, Value};
 mod bridge;
 #[cfg(windows)]
 mod desktop;
+#[cfg(any(windows, test))]
+mod image;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
