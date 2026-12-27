@@ -135,13 +135,14 @@ struct Capture {
 }
 
 impl Capture {
-    async fn read(
+    async fn read<T>(
         &mut self,
         stdout: impl tokio::io::AsyncRead + Unpin,
         mut stderr: impl tokio::io::AsyncRead + Unpin,
         response_limit: usize,
         diagnostic_limit: usize,
-    ) -> Result<(), CaptureError> {
+        wait: impl Future<Output = std::io::Result<T>>,
+    ) -> Result<T, CaptureError> {
         // Fail immediately on byte N+1. Waiting for stderr EOF first can
         // deadlock when the child is blocked writing more stdout.
         let response = async {
@@ -158,10 +159,36 @@ impl Capture {
                 .await?;
             // Keep just the bounded prefix while allowing the writer to exit.
             tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
-            Ok(())
+            Ok::<_, CaptureError>(())
         };
-        tokio::try_join!(response, diagnostics)?;
-        Ok(())
+        let complete = async {
+            let (_, status) =
+                tokio::try_join!(response, async { wait.await.map_err(CaptureError::Io) })?;
+            Ok::<_, CaptureError>(status)
+        };
+
+        // A verbose OpenSSH ControlPersist master can retain stderr long
+        // after its client exits. Only the client's exit and stdout EOF
+        // are required. Drain stderr while it runs to avoid backpressure.
+        tokio::pin!(diagnostics, complete);
+        tokio::select! {
+            biased;
+            result = &mut diagnostics => {
+                result?;
+                complete.await
+            }
+            result = &mut complete => {
+                let status = result?;
+                // Collect diagnostics queued between the last poll and exit.
+                // Never wait for more bytes from a detached process.
+                tokio::select! {
+                    biased;
+                    result = diagnostics => result?,
+                    () = std::future::ready(()) => {}
+                }
+                Ok(status)
+            }
+        }
     }
 
     async fn wait(
@@ -173,11 +200,13 @@ impl Capture {
     ) -> Result<std::process::ExitStatus, CaptureError> {
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
-        let work = async {
-            self.read(stdout, stderr, response_limit, diagnostic_limit)
-                .await?;
-            child.wait().await.map_err(CaptureError::Io)
-        };
+        let work = self.read(
+            stdout,
+            stderr,
+            response_limit,
+            diagnostic_limit,
+            child.wait(),
+        );
         let result = tokio::time::timeout(deadline, work)
             .await
             .unwrap_or(Err(CaptureError::Deadline));
@@ -657,7 +686,13 @@ mod tests {
         let (_writer, open_stderr) = tokio::io::duplex(1);
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            capture.read(&b"12345"[..], open_stderr, 4, 2),
+            capture.read(
+                &b"12345"[..],
+                open_stderr,
+                4,
+                2,
+                std::future::pending::<std::io::Result<()>>(),
+            ),
         )
         .await
         .expect("stderr is deliberately open");
@@ -666,9 +701,33 @@ mod tests {
 
         let mut capture = Capture::default();
         let noisy = vec![b'x'; 1024 * 1024];
-        capture.read(&b"1234"[..], &noisy[..], 4, 2).await.unwrap();
+        capture
+            .read(&b"1234"[..], &noisy[..], 4, 2, std::future::ready(Ok(())))
+            .await
+            .unwrap();
         assert_eq!(capture.stdout, b"1234");
         assert_eq!(capture.stderr, b"xx");
+    }
+
+    #[tokio::test]
+    async fn capture_keeps_diagnostics_queued_on_exit() {
+        use tokio::io::AsyncWriteExt;
+        let mut capture = Capture::default();
+        let (mut writer, stderr) = tokio::io::duplex(64);
+        let exit = async {
+            writer.write_all(b"denied").await?;
+            Ok(7)
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            capture.read(&b"ok"[..], stderr, 2, 4, exit),
+        )
+        .await
+        .expect("diagnostic stream is deliberately open")
+        .unwrap();
+        assert_eq!(result, 7);
+        assert_eq!(capture.stdout, b"ok");
+        assert_eq!(capture.stderr, b"deni");
     }
 
     #[test]

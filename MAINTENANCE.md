@@ -67,6 +67,14 @@ is an `IP_ECHO_HTTP` failure. Use the [failure table](README.md#ip-failure-diagn
 to distinguish both from an unavailable location database. Do not infer
 search availability from the IP check.
 
+When the first call times out at `RESPONSE_STARTED` and a repeat succeeds,
+compare the SSH client's exit time and stdout EOF with the diagnostic
+stream lifetime. A verbose OpenSSH connection master can retain stderr
+until `ControlPersist` expires. Exercise both `completed_ssh_calls` tests
+in `tests/cli_integration.rs` before changing the deadline. A live client
+or an open response pipe must still time out. Preserve the response byte
+cap, bounded diagnostic prefix and host key checks.
+
 ## Failure tree and result interpretation
 
 * Configuration or argument error: compare requested scope and ID with `StatusInput::resolve` and `Config::validate`; MCP deliberately redacts detailed configuration errors. CLI diagnostics may contain private paths or TOML; sanitize before sharing.
