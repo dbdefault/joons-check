@@ -308,7 +308,29 @@ fn parse_status_input(value: Value) -> Result<StatusInput, serde_json::Error> {
             "omit scope or id instead of passing null",
         ));
     }
+    // Serde also accepts externally tagged enum maps. MCP advertises a string.
+    if value.get("scope").is_some_and(|scope| !scope.is_string()) {
+        return Err(serde::de::Error::custom(
+            "scope must be a string: local, host or fleet",
+        ));
+    }
     serde_json::from_value(value)
+}
+
+#[test]
+fn status_and_ip_scope_only_accept_schema_strings() {
+    for scope in ["local", "host", "fleet"] {
+        let err = parse_status_input(serde_json::json!({"scope":{(scope):null}})).unwrap_err();
+        assert!(err.to_string().contains("scope"), "{err}");
+        assert!(parse_status_input(serde_json::json!({"scope":scope})).is_ok());
+    }
+    for scope in [
+        serde_json::json!([0]),
+        serde_json::json!(true),
+        serde_json::json!(123),
+    ] {
+        assert!(parse_status_input(serde_json::json!({"scope":scope})).is_err());
+    }
 }
 
 #[test]
