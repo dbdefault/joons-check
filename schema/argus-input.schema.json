@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "view": {
+      "type": "string",
+      "enum": ["overview", "history_1h", "history_24h", "history_7d", "history_30d"],
+      "default": "overview",
+      "description": "Current aggregate readings or a fixed time range with up to 30 buckets. Coverage depends on recorded samples."
+    }
+  },
+  "additionalProperties": false
+}

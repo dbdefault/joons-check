@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, prelude::*};
 
 use joons_check::collector::collect_local_snapshot;
 use joons_check::config::load_config;
@@ -71,10 +71,21 @@ enum Command {
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .with_target(false)
+    // rmcp logs full request/response bodies, including errors at WARN.
+    // A verbose environment setting must not re-enable those events.
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target().split("::").next() != Some("rmcp")
+                && !meta
+                    .module_path()
+                    .is_some_and(|path| path.starts_with("rmcp::"))
+        }))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_target(false),
+        )
         .try_init();
 }
 
@@ -127,8 +138,9 @@ fn print_status_human(output: &StatusOutput) {
 
 // Older Check peers reject unknown fields when reading the default CLI JSON.
 fn ip_cli_json(mut output: IpOutput, with_observed_at: bool) -> serde_json::Result<String> {
-    if !with_observed_at {
-        for row in &mut output.results {
+    for row in &mut output.results {
+        row.clear_diagnostics();
+        if !with_observed_at {
             row.observed_at_epoch_s = None;
         }
     }
@@ -240,14 +252,16 @@ async fn run(cli: Cli) -> Result<(), CheckError> {
             } else {
                 for row in &output.results {
                     println!(
-                        "  {}  state={}  ip={}  country={}  city={}  zone={}  error={}",
+                        "  {}  state={}  ip={}  country={}  city={}  zone={}  error={}  phase={}  code={}",
                         row.id,
                         row.state,
                         row.public_ip.as_deref().unwrap_or("-"),
                         row.country_code.as_deref().unwrap_or("-"),
                         row.city.as_deref().unwrap_or("-"),
                         row.zone,
-                        row.error.as_deref().unwrap_or("-")
+                        row.error.as_deref().unwrap_or("-"),
+                        row.failure_phase.as_deref().unwrap_or("-"),
+                        row.error_code.as_deref().unwrap_or("-")
                     );
                 }
             }
@@ -303,5 +317,25 @@ mod ip_wire_tests {
             serde_json::from_str(&ip_cli_json(new_reader.clone(), true).unwrap()).unwrap();
         assert_eq!(opt_in["results"][0]["observed_at_epoch_s"], 1234);
         assert_eq!(serde_json::to_value(new_reader).unwrap(), opt_in);
+    }
+
+    #[test]
+    fn rpc_diagnostics_do_not_change_the_cli_wire() {
+        use joons_check::{ip::IpReport, schema::Scope};
+        let mut report = IpReport::error("fixture", 9, "echo HTTP 502");
+        report.failure_phase = Some("IP_ECHO_HTTP".into());
+        report.error_code = Some("HTTP_ERROR".into());
+        report.http_status = Some(502);
+        for observed in [true, false] {
+            let output = IpOutput::new(Scope::Local, 9, vec![report.clone()]);
+            let data: Value =
+                serde_json::from_str(&ip_cli_json(output, observed).unwrap()).unwrap();
+            let row = &data["results"][0];
+            for name in ["failure_phase", "error_code", "http_status"] {
+                assert!(row.get(name).is_none(), "{name}");
+            }
+            assert_eq!(row["error"], "echo HTTP 502");
+            assert_eq!(row.get("observed_at_epoch_s").is_some(), observed);
+        }
     }
 }

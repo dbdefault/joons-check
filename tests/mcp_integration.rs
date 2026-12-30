@@ -85,7 +85,7 @@ ssh_alias = "lab-readonly"
 
     // 1. Verify exact tool set and read-only annotations
     let tools = client.list_all_tools().await.expect("list_all_tools");
-    assert_eq!(tools.len(), 3, "must expose exactly three tools");
+    assert_eq!(tools.len(), 5, "must expose exactly five tools");
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let list_in_schema: Value = serde_json::from_str(
@@ -166,6 +166,10 @@ ssh_alias = "lab-readonly"
             .unwrap()
             .contains("last successful")
     );
+    let timing = status_tool.description.as_deref().unwrap();
+    for detail in ["elapsed_ms", "SSH", "cpu_sample_ms", "client round trip"] {
+        assert!(timing.contains(detail), "{detail}");
+    }
     assert_eq!(ip_tool.input_schema, status_tool.input_schema);
     assert_eq!(
         ip_tool.annotations.as_ref().and_then(|a| a.read_only_hint),

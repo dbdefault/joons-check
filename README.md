@@ -4,15 +4,15 @@
 
 An on-demand, read-only Windows and Linux host snapshot module for AI clients and operators. Built in Rust (edition 2024) under the MIT license, JOONS Check collects CPU, memory, fixed-disk, and uptime counters locally via `sysinfo` and across configured hosts in parallel over system OpenSSH.
 
-No background daemon, historical database, dashboard, health scoring, automatic remediation, or arbitrary remote command execution. JOONS Check reports verified measurements; judgment stays with the operator or AI client.
+The core snapshot tools work on demand. An optional [Windows Argus integration](docs/argus.md) offers aggregate measurements and history through `check.argus` and ten detailed read-only operations through `check.argus_query`. Detailed reads may include application names and process IDs. Its companion runs for the lifetime of that app when a non-interactive collector needs it.
 
 ## Features
 
-For isolated Release checks only, `JOONS_CONTRACT_PROBE=1` makes `serve` accept only `{}`. List and status use bundled examples; IP returns an explicit unavailable report. No inventory, SSH, public IP lookup or host measurement is used. Do not enable this in production.
+For isolated Release checks only, `JOONS_CONTRACT_PROBE=1` makes `serve` accept only `{}`. List and status use bundled examples; IP and Argus return explicit unavailable reports. No inventory, SSH, public IP lookup or host measurement is used. Do not enable this in production.
 
 - **Standalone local snapshot**: `joons-check local --json` requires no configuration file.
-- **Parallel fleet collection**: queries up to 6 configured hosts concurrently over system OpenSSH with a 5.0s per-host deadline, 6.0s overall fleet budget, and 64 KiB per-host response limit. Deployments whose cold SSH connections take longer can raise both deadlines with `JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` (1000–120000 ms; invalid values fall back to the defaults).
-- **Read-only MCP server**: `joons-check serve` exposes three read-only tools (`check.list`, `check.status`, `check.ip`) over stdio with structured JSON output matching `schema/*.schema.json`.
+- **Parallel fleet collection**: queries up to 32 configured hosts concurrently over system OpenSSH with a 4.0s per-host deadline, 4.5s overall fleet budget, and 64 KiB per-host response limit. Deployments whose cold SSH connections take longer can raise both deadlines with `JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` (1000–120000 ms; invalid values fall back to the defaults).
+- **Read-only MCP server**: `joons-check serve` exposes four read-only tools (`check.list`, `check.status`, `check.ip`, `check.argus`) over stdio with structured JSON output.
 - **Zero-trust inventory boundary**: only aliases declared in the operator-owned TOML file can be queried; OpenSSH runs with `-n -T -x -a`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, and the fixed remote command `joons-check local --json`.
 
 ## Installation
@@ -115,6 +115,8 @@ Example MCP client configuration:
 | --- | --- | --- | --- |
 | `check.list` | Yes | [list-input.schema.json](schema/list-input.schema.json) | [list-output.schema.json](schema/list-output.schema.json) |
 | `check.status` | Yes | [status-input.schema.json](schema/status-input.schema.json) | [status-output.schema.json](schema/status-output.schema.json) |
+| `check.ip` | Yes | [status-input.schema.json](schema/status-input.schema.json) | Measured public egress IP and available geolocation for each selected host. See [IP check](#ip-check). |
+| `check.argus` | Yes | [argus-input.schema.json](schema/argus-input.schema.json) | [Windows aggregate counters and history](docs/argus.md) |
 
 Example `check.status` arguments:
 - `{}` or `{"scope": "local"}` — local machine snapshot
@@ -125,6 +127,10 @@ Example `check.status` arguments:
 
 - Selective `sysinfo` refresh: samples CPU twice on the same `System` instance across `MINIMUM_CPU_UPDATE_INTERVAL`.
 - Monotonic `elapsed_ms` and UTC RFC 3339 (`Z`) `observed_at`.
+  For a remote status report, the caller measures `results[].elapsed_ms` from
+  SSH startup through command completion, including the remote collection.
+  The full client round trip and the CPU sample window (`cpu_sample_ms`)
+  are separate measurements.
 - Integer byte counts with `available <= total` enforced for memory and every disk.
 - Opaque, deterministic local fixed volume IDs (`vol1`, `vol2`, ...); network and removable media are excluded.
 - Unreadable metrics return `null` with `state: "partial"` and `error_code: "METRIC_UNAVAILABLE"`.
@@ -133,9 +139,9 @@ Example `check.status` arguments:
 Performance targets:
 - Local snapshot p95: `<= 1.0s`
 - 6 healthy hosts in parallel: `<= 2.0s`
-- Fleet including stalled/unresponsive hosts: `<= 6.0s`
-- Individual host deadline: `5.0s`
-- Max concurrency: `6`
+- Fleet including stalled/unresponsive hosts: `<= 4.5s`
+- Individual host deadline: `4.0s`
+- Max concurrency: `32`
 - Max response size per host: `64 KiB`
 
 ## Local Verification
@@ -160,7 +166,31 @@ MIT — see [LICENSE](LICENSE).
 `check.ip` / `joons-check ip [alias|fleet] --json` measures the public IP (pure `curl` to icanhazip.com) and location from the DB-IP Lite MMDB database (CC BY 4.0, no key; IP geolocation by DB-IP). Place `dbip-city-lite.mmdb` next to the executable or set `JOONS_DBIP_MMDB`. Result includes country and a `china`/`global` zone label. Route by measured exit zone, not physical location; the AI procedure is `search.guide` in joons-search.
 
 
-The default `joons-check ip --json` remains compatible with strict v1 SSH peers. Use `joons-check ip --json --with-observed-at` or the MCP `check.ip` tool for available observation timestamps. Rows from an older peer may have no observation time; missing times are not inferred.
+The default `joons-check ip --json` remains compatible with strict v1 SSH peers. Remote IP checks request `--with-observed-at`, and the MCP `check.ip` tool returns available observation timestamps. Rows from an older peer may have no observation time; missing times are not inferred.
+
+### IP failure diagnostics
+
+Inspect each `check.ip` result independently. On failure, the MCP row
+includes `failure_phase` and `error_code` next to the existing `error`.
+An observed HTTP rejection also includes `http_status`. These fields are
+available in the human CLI as phase, code and error text. The JSON CLI
+retains the strict v1 wire format for older collectors. A successful
+search and a successful exit measurement are independent observations.
+
+| Symptom | Where to check |
+| --- | --- |
+| `QUEUE` | The fleet budget expired before the check could start. |
+| `SSH_AUTH` or `HOST_KEY` | Review the configured identity or host key with the operator. |
+| `REMOTE_COMMAND` or `REMOTE_RESPONSE` | Check the authorized collector command and its single local v1 response. |
+| `IP_ECHO_DNS`, `IP_ECHO_CONNECT` or `IP_ECHO_TLS` | Check name resolution, connectivity or certificate validation on the measured host. |
+| `IP_ECHO_HTTP` | The external service returned an HTTP error. Older collectors may report curl exit 22 without a status number. |
+| `GEOLOCATION` | Keep the measured IP. Check the local MMDB before inferring a region. |
+
+A timeout reports the last observed SSH milestone if available. `UNKNOWN`
+means that no reliable milestone was recorded. A local entry in a named
+or fleet check is subject to the per-host timeout and the remaining fleet
+budget. The echo request uses a fixed URL with curl startup files disabled.
+The results omit raw SSH diagnostics, HTTP headers and response bodies.
 
 ### Status failure diagnostics
 
@@ -173,5 +203,10 @@ RESPONSE_STARTED are progress observations, not proof that a host is offline.
 NAME_RESOLUTION and HOST_KEY identify explicit failures. FLEET_QUEUE means
 no slot was available before the budget expired. UNKNOWN preserves ambiguity.
 Never persist raw SSH diagnostic output.
+
+Both remote checks require the SSH client to exit and its response stream
+to close within the deadline. On Unix a shared connection can outlive the
+client and keep the diagnostic stream open. This no longer delays a
+completed response or forces a retry on the first call.
 
 The supplemental check.status text also includes host_history with last_success_at in UTC per alias. Only fully healthy responses update it. Unseen hosts start with null. History is atomically saved next to the inventory in hosts.last-ok.json under a separate file lock. Only aliases and UTC timestamps are stored. If storage is busy, corrupt or unavailable, history_scope reports process instead of persistent. Remove the history file while stopped before reassigning an alias.

@@ -22,12 +22,22 @@
     {
       "id": "check.status",
       "category": "Systems/Snapshot",
-      "description": "Read local, named or fleet CPU, memory and disk counters."
+      "description": "Read local, named or fleet CPU, memory and disk counters. Remote results[].elapsed_ms includes SSH transport and collection as timed by the caller. It differs from the CPU sampling interval (cpu_sample_ms) and excludes the full client round trip."
     },
     {
       "id": "check.ip",
       "category": "Systems/Network",
       "description": "Measure public IP, country/city (DB-IP Lite) and china/global zone. Use before choosing search.searxng_cn vs search.searxng_global."
+    },
+    {
+      "id": "check.argus",
+      "category": "Systems/Monitoring",
+      "description": "Read Windows Argus aggregate counters or bounded history without process details."
+    },
+    {
+      "id": "check.argus_query",
+      "category": "Systems/Monitoring",
+      "description": "Query ten read-only Argus operations on one Windows desktop. Detailed results can include local program names and process IDs."
     }
   ]
 }

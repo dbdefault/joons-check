@@ -11,7 +11,7 @@
 
 [AGENTS.md](AGENTS.md) governs portability, private data and verification. [src/main.rs](src/main.rs) parses CLI commands; [src/mcp.rs](src/mcp.rs) `CheckServer` exposes MCP tools. [src/config.rs](src/config.rs) loads and validates inventory. [src/collector.rs](src/collector.rs) uses `sysinfo` for local snapshots; [src/ssh.rs](src/ssh.rs) `RunnerOptions`, `collect_host_snapshot`, and `collect_fleet_snapshot` bound remote work. [src/schema.rs](src/schema.rs) defines scope and validates reports; [schema/](schema/) and [fixtures/](fixtures/) are compatibility artifacts. [src/ip.rs](src/ip.rs) collects exit IP and DB-IP geolocation. [STANDARD.md](STANDARD.md), [module.json](module.json), and [tests/](tests/) supply additional contracts and coverage.
 
-This is an on-demand snapshot, not a daemon, historical monitor, score, remediation system or arbitrary remote shell. Remote commands are fixed: `joons-check local --json` for status and `joons-check ip --json` for IP. OpenSSH uses batch mode, strict known-host checking, no forwarding, and on non-Windows attempts connection reuse. Fleet status runs up to six checks in parallel. The default 5-second host deadline and 6-second fleet budget cover remote SSH work and scheduling. A local CPU sample or disk read already in progress can run longer. The per-host remote response limit is 65,536 bytes. Results retain inventory order. A `local = true` inventory entry participates under its configured ID; an unlisted local machine is not automatically added to fleet.
+The portable tools take on-demand snapshots. See [Argus](docs/argus.md) for the optional Windows desktop companion and its lifetime. Remote commands are fixed: `joons-check local --json` for status and `joons-check ip --json` for IP. OpenSSH uses batch mode, strict known-host checking, no forwarding, and on non-Windows attempts connection reuse. Fleet status runs up to six checks in parallel. The default 5-second host deadline and 6-second fleet budget cover remote SSH work and scheduling. A local CPU sample or disk read already in progress can run longer. The per-host remote response limit is 65,536 bytes. Results retain inventory order. A `local = true` inventory entry participates under its configured ID; an unlisted local machine is not automatically added to fleet.
 
 ## Tools and CLI
 
@@ -20,6 +20,8 @@ This is an on-demand snapshot, not a daemon, historical monitor, score, remediat
 | `check.list` | `{}` | Configured IDs in order; no host contact. Extra fields rejected. |
 | `check.status` | optional `scope`, optional `id` | CPU, memory, fixed disks and uptime snapshot. |
 | `check.ip` | optional `scope`, optional `id` | Public exit IP and DB-IP location; shares status input schema. |
+| `check.argus` | optional `view` | Fixed Windows overview or history. Use a Windows gateway target and a matching desktop companion. |
+| `check.argus_query` | optional `operation` and operation fields | Ten read-only Argus calls. Output can include program names and process IDs. [Parameters and privacy](docs/argus.md#detailed-reads) |
 
 For both status and IP, `{}` or `{"scope":"local"}` means local; `{"scope":"host","id":"example"}` selects a configured ID; `{"scope":"fleet"}` selects configured entries. Host requires an ID; ID without host scope, ID with local/fleet, reserved host ID `local`, unknown fields and unknown IDs are rejected. `check.ip` has no separately advertised output schema in `mcp.rs`; do not assume status fields apply to IP.
 
@@ -55,7 +57,25 @@ Unknown keys, duplicate IDs, `local` as ID, malformed IDs and invalid SSH aliase
 
 `JOONS_CHECK_HOST_TIMEOUT_MS` and `JOONS_CHECK_FLEET_BUDGET_MS` override the remote and queue budgets only for integers from 1000 to 120000; invalid values fall back. `RUST_LOG` controls stderr tracing. The remote collector must already be on the noninteractive remote PATH; authorization, verified host keys and existing SSH configuration belong to the operator.
 
-IP uses system `curl -4` against `https://icanhazip.com`, with a four-second curl limit and five-second wrapper, then the first existing DB-IP Lite MMDB candidate: nonempty `JOONS_DBIP_MMDB`, executable directory, `$HOME/.local/share/joons-check`, `%APPDATA%/joons-check`, then `/usr/local/share/joons-check` (all named `dbip-city-lite.mmdb`). The first existing file is used even if unreadable; no later candidate is tried in that case. DB-IP attribution is `IP geolocation by DB-IP (CC BY 4.0)`. `CN` maps to `china`, other known country codes to `global`, absent country to `unknown`. The measured exit is not the host's physical location.
+IP uses system `curl -q -4` against `https://icanhazip.com`, with a four-second curl limit and five-second wrapper, then the first existing DB-IP Lite MMDB candidate: nonempty `JOONS_DBIP_MMDB`, executable directory, `$HOME/.local/share/joons-check`, `%APPDATA%/joons-check`, then `/usr/local/share/joons-check` (all named `dbip-city-lite.mmdb`). The first existing file is used even if unreadable; no later candidate is tried in that case. DB-IP attribution is `IP geolocation by DB-IP (CC BY 4.0)`. `CN` maps to `china`, other known country codes to `global`, absent country to `unknown`. The measured exit is not the host's physical location.
+
+Named and fleet IP checks include local entries in the deadline calculation.
+If a slow echo consumes the remaining time, check the per-host timeout
+and fleet budget. Use `scope=host` with one known ID to avoid querying
+other devices. The echo code never enables SSH forwarding or changes
+known host settings. An SSH permission error after command dispatch is a
+`REMOTE_COMMAND` failure. An HTTP 403 returned by the IP echo service
+is an `IP_ECHO_HTTP` failure. Use the [failure table](README.md#ip-failure-diagnostics)
+to distinguish both from an unavailable location database. Do not infer
+search availability from the IP check.
+
+When the first call times out at `RESPONSE_STARTED` and a repeat succeeds,
+compare the SSH client's exit time and stdout EOF with the diagnostic
+stream lifetime. A verbose OpenSSH connection master can retain stderr
+until `ControlPersist` expires. Exercise both `completed_ssh_calls` tests
+in `tests/cli_integration.rs` before changing the deadline. A live client
+or an open response pipe must still time out. Preserve the response byte
+cap, bounded diagnostic prefix and host key checks.
 
 ## Failure tree and result interpretation
 
@@ -63,7 +83,7 @@ IP uses system `curl -4` against `https://icanhazip.com`, with a four-second cur
 * Status `partial` / `METRIC_UNAVAILABLE`: some metrics are null, not zero. `timeout` / `DEADLINE_EXCEEDED` means the collection deadline expired, not that the host is off. `BUDGET_EXHAUSTED` is a fleet scheduling/budget result.
 * `HOST_KEY_REJECTED` or `ACCESS_DENIED`: seek operator review of verified host keys or authorization; never disable checks. `TRANSPORT_FAILED` includes network/SSH failures; `COLLECTOR_MISSING` is reported only for recognizable missing-command evidence. Ambiguous nonzero exits may be `COLLECTION_FAILED`.
 * `INCOMPATIBLE_SCHEMA`, `INVALID_RESPONSE`, `OUTPUT_LIMIT`: compare remote collector revision, schema version, single-local-result envelope and 64 KiB limit; see `parse_and_validate_remote_response`. Do not relax validation to hide malformed output.
-* IP `error` means IP collection failed; `partial` can preserve a public IP while MMDB is absent, unreadable, lacks the IP, or lookup fails. `unknown` is not proof of global or China. IP reports use string `error` and `state`, not status `error_code`.
+* IP `error` means IP collection failed; `partial` can preserve a public IP while MMDB is absent, unreadable, lacks the IP, or lookup fails. `unknown` is not proof of global or China. The MCP result keeps `error` and `state` and adds `failure_phase`, `error_code` and a measured `http_status` when applicable. The CLI JSON retains the v1 fields.
 * Check successful rows independently even when other hosts fail. Results are observations at a point in time, not health or remediation decisions.
 
 ## Worked synthetic failure dialogues and repairs
@@ -97,9 +117,9 @@ For an isolated synthetic inventory containing IDs `example_local` and `example_
 The list proves only that configuration loaded. A subsequent fleet status call `{"name":"check.status","arguments":{"scope":"fleet"}}` can return the following complete synthetic structured output:
 
 ```json
-{"schema_version":1,"scope":"fleet","elapsed_ms":5000,"results":[
+{"schema_version":1,"scope":"fleet","elapsed_ms":4000,"results":[
   {"id":"example_local","elapsed_ms":205,"state":"ok","platform":"linux","revision":"261218","build_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_at":"2026-12-18T09:00:00Z","cpu_usage_percent":14.9,"cpu_sample_ms":205,"memory_total_bytes":8589934592,"memory_available_bytes":4294967296,"uptime_seconds":1023,"disks":[],"error_code":null},
-  {"id":"example_remote","elapsed_ms":5000,"state":"timeout","platform":null,"revision":null,"build_commit":null,"observed_at":null,"cpu_usage_percent":null,"cpu_sample_ms":null,"memory_total_bytes":null,"memory_available_bytes":null,"uptime_seconds":null,"disks":null,"error_code":"DEADLINE_EXCEEDED"}
+  {"id":"example_remote","elapsed_ms":4000,"state":"timeout","platform":null,"revision":null,"build_commit":null,"observed_at":null,"cpu_usage_percent":null,"cpu_sample_ms":null,"memory_total_bytes":null,"memory_available_bytes":null,"uptime_seconds":null,"disks":null,"error_code":"DEADLINE_EXCEEDED"}
 ]}
 ```
 
@@ -112,7 +132,7 @@ Regression: use the mock-SSH fleet cases in [tests/cli_integration.rs](tests/cli
 For `{"name":"check.ip","arguments":{}}`, suppose an isolated mock returns the documentation-only IPv4 address `192.0.2.1` and no MMDB candidate exists. The source-shaped structured result is:
 
 ```json
-{"schema_version":1,"scope":"local","elapsed_ms":12,"results":[{"id":"local","elapsed_ms":12,"state":"partial","public_ip":"192.0.2.1","country_code":null,"country_name":null,"region":null,"city":null,"latitude":null,"longitude":null,"zone":"unknown","source":"dbip-city-lite","attribution":"IP geolocation by DB-IP (CC BY 4.0)","error":"DB-IP Lite MMDB not installed; download dbip-city-lite MMDB (CC BY 4.0) and set JOONS_DBIP_MMDB"}]}
+{"schema_version":1,"scope":"local","elapsed_ms":12,"results":[{"id":"local","elapsed_ms":12,"state":"partial","public_ip":"192.0.2.1","country_code":null,"country_name":null,"region":null,"city":null,"latitude":null,"longitude":null,"zone":"unknown","source":"dbip-city-lite","attribution":"IP geolocation by DB-IP (CC BY 4.0)","failure_phase":"GEOLOCATION","error_code":"MMDB_MISSING","error":"DB-IP Lite MMDB not installed; download dbip-city-lite MMDB (CC BY 4.0) and set JOONS_DBIP_MMDB"}]}
 ```
 
 Timings are illustrative. Trace: `collect_local_ip` obtains a parseable IP, then `mmdb_candidates` finds no existing file; the IP survives but no exit zone is inferred. The practical repair is for an authorized operator to provide an already obtained, appropriate DB-IP Lite database in a supported location or set `JOONS_DBIP_MMDB`; check earlier candidate precedence if an existing file cannot be opened. No download or installation is implied by this example. Regression-check missing, unreadable, lookup-miss and successful mock cases, ensuring `partial` remains distinct from a curl `error`; test `zone_for` for `CN`, another country, and no country. Never substitute physical host location for missing exit data.

@@ -240,91 +240,18 @@ fn error_and_timeout_reports_match_inline_snapshots() {
 }
 
 #[cfg(unix)]
-fn create_mock_ssh(dir: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
-    let script = dir.join("mock_ssh.sh");
-    let body = r#"#!/usr/bin/env sh
-alias="$1"
-case "$alias" in
-  ok_alias)
-    cat <<'EOF'
-{"schema_version":1,"scope":"local","elapsed_ms":10,"results":[{"id":"local","elapsed_ms":10,"state":"ok","platform":"linux","revision":"261218","build_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_at":"2026-12-18T09:00:00Z","cpu_usage_percent":12.5,"cpu_sample_ms":205,"memory_total_bytes":8589934592,"memory_available_bytes":4294967296,"uptime_seconds":1023,"disks":[{"id":"vol1","total_bytes":200000000000,"available_bytes":25000000000}],"error_code":null}]}
-EOF
-    exit 0
-    ;;
-  partial_alias)
-    cat <<'EOF'
-{"schema_version":1,"scope":"local","elapsed_ms":10,"results":[{"id":"local","elapsed_ms":10,"state":"partial","platform":"windows","revision":"261218","build_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observed_at":"2026-12-18T09:00:00Z","cpu_usage_percent":null,"cpu_sample_ms":null,"memory_total_bytes":8589934592,"memory_available_bytes":4294967296,"uptime_seconds":1023,"disks":[],"error_code":"METRIC_UNAVAILABLE"}]}
-EOF
-    exit 0
-    ;;
-  connect_wait) echo "debug1: Connecting to example" >&2; exec sleep 3 ;;
-  auth_wait) echo "debug1: Authentications that can continue: publickey" >&2; exec sleep 3 ;;
-  exec_wait) echo "debug1: Sending command: example" >&2; exec sleep 3 ;;
-  read_wait) printf "{" ; exec sleep 3 ;;
-  timeout_alias)
-    sleep 3
-    exit 0
-    ;;
-  bad_json_alias)
-    printf 'not json at all'
-    exit 0
-    ;;
-  schema_v2_alias)
-    printf '{"schema_version":2,"scope":"local","elapsed_ms":1,"results":[]}'
-    exit 0
-    ;;
-  exceed_and_hold)
-    printf '%129s' ''
-    exec sleep 3
-    ;;
-  exact_limit) printf '%128s' '' ;;
-  noisy_denial)
-    echo "Permission denied (publickey)." >&2
-    i=0
-    while [ "$i" -lt 128 ]; do printf '%4096s' '' >&2; i=$((i+1)); done
-    exit 255
-    ;;
-  oversize_alias)
-    python3 -c 'print("x" * 70000)'
-    exit 0
-    ;;
-  hostkey_alias)
-    echo "Host key verification failed." >&2
-    exit 255
-    ;;
-  denied_alias)
-    echo "Permission denied (publickey)." >&2
-    exit 255
-    ;;
-  missing_alias)
-    echo "bash: joons-check: command not found" >&2
-    exit 127
-    ;;
-  transport_alias)
-    echo "ssh: connect to host example port 22: Connection refused" >&2
-    exit 255
-    ;;
-  *)
-    exit 1
-    ;;
-esac
-"#;
-    fs::write(&script, body).unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
-    script
+fn mock_ssh() -> std::path::PathBuf {
+    // Concurrent process creation can briefly inherit a writable handle
+    // to a freshly generated script. Execute a checked-in fixture instead.
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mock_ssh.sh")
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn ssh_output_bound_does_not_wait_for_the_other_pipe_to_close() {
     use joons_check::ssh::{collect_remote_host, collect_remote_ip};
-    let tmp = TempDir::new().unwrap();
     let opts = RunnerOptions {
-        ssh_program: create_mock_ssh(tmp.path()).into_os_string(),
+        ssh_program: mock_ssh().into_os_string(),
         use_openssh_flags: false,
         max_response_bytes: 128,
         ..Default::default()
@@ -356,8 +283,7 @@ async fn ssh_output_bound_does_not_wait_for_the_other_pipe_to_close() {
 #[cfg(unix)]
 #[tokio::test]
 async fn fleet_handles_ok_partial_timeout_and_all_error_modes_in_order() {
-    let tmp = TempDir::new().unwrap();
-    let mock = create_mock_ssh(tmp.path());
+    let mock = mock_ssh();
 
     let opts = RunnerOptions {
         ssh_program: mock.into_os_string(),
@@ -496,8 +422,7 @@ async fn fleet_handles_ok_partial_timeout_and_all_error_modes_in_order() {
 #[cfg(unix)]
 #[tokio::test]
 async fn fleet_marks_skipped_hosts_budget_exhausted() {
-    let tmp = TempDir::new().unwrap();
-    let mock = create_mock_ssh(tmp.path());
+    let mock = mock_ssh();
 
     let opts = RunnerOptions {
         ssh_program: mock.into_os_string(),
@@ -533,8 +458,7 @@ async fn fleet_marks_skipped_hosts_budget_exhausted() {
 #[cfg(unix)]
 #[tokio::test]
 async fn timeout_progress_survives_cancellation() {
-    let tmp = TempDir::new().unwrap();
-    let mock = create_mock_ssh(tmp.path());
+    let mock = mock_ssh();
     let opts = RunnerOptions {
         ssh_program: mock.into_os_string(),
         use_openssh_flags: false,
@@ -612,5 +536,85 @@ fn ip_local_scopes_preserve_report_and_timestamp_contract() {
                 assert!(out["elapsed_ms"].as_u64().unwrap() >= row["elapsed_ms"].as_u64().unwrap());
             }
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn access_denied_after_login_is_a_remote_command_failure() {
+    let opts = RunnerOptions {
+        ssh_program: mock_ssh().into_os_string(),
+        use_openssh_flags: false,
+        ..Default::default()
+    };
+    for (alias, phase) in [
+        ("denied_alias", "SSH_AUTH"),
+        ("remote_denial", "REMOTE_COMMAND"),
+    ] {
+        let host = HostConfig {
+            id: "fixture".into(),
+            ssh_alias: alias.into(),
+            local: false,
+        };
+        let report =
+            joons_check::ssh::collect_remote_host(&host, &opts, Duration::from_secs(2)).await;
+        assert_eq!(report.error_code, Some(HostErrorCode::AccessDenied));
+        assert_eq!(report.failure_phase, Some(phase));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_ssh_calls_do_not_wait_for_detached_diagnostics() {
+    use joons_check::ssh::{collect_remote_host, collect_remote_ip};
+    let opts = RunnerOptions {
+        ssh_program: mock_ssh().into_os_string(),
+        use_openssh_flags: false,
+        ..Default::default()
+    };
+    let host = |alias: &str| HostConfig {
+        id: "test".into(),
+        ssh_alias: alias.into(),
+        local: false,
+    };
+    let limit = Duration::from_millis(800);
+    let status_host = host("detached_status");
+    let ip_host = host("detached_ip");
+    let denied = host("detached_denial");
+    let (status, ip, failure) = tokio::join!(
+        collect_remote_host(&status_host, &opts, limit),
+        collect_remote_ip(&ip_host, &opts, limit),
+        collect_remote_ip(&denied, &opts, limit)
+    );
+    assert_eq!(status.state, HostState::Ok);
+    assert!(status.validate().is_ok());
+    assert_eq!(ip.public_ip.as_deref(), Some("192.0.2.1"));
+    assert_eq!(ip.state, "ok");
+    assert_eq!(failure.error_code.as_deref(), Some("ACCESS_DENIED"));
+    assert_eq!(failure.failure_phase.as_deref(), Some("SSH_AUTH"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_ssh_calls_require_exit_and_a_closed_response() {
+    use joons_check::ssh::{collect_remote_host, collect_remote_ip};
+    let opts = RunnerOptions {
+        ssh_program: mock_ssh().into_os_string(),
+        use_openssh_flags: false,
+        ..Default::default()
+    };
+    for alias in ["closed_streams", "open_response"] {
+        let host = HostConfig {
+            id: "test".into(),
+            ssh_alias: alias.into(),
+            local: false,
+        };
+        let limit = Duration::from_millis(200);
+        let (status, ip) = tokio::join!(
+            collect_remote_host(&host, &opts, limit),
+            collect_remote_ip(&host, &opts, limit)
+        );
+        assert_eq!(status.state, HostState::Timeout, "{alias}");
+        assert_eq!(ip.state, "timeout", "{alias}");
     }
 }

@@ -14,13 +14,14 @@ use crate::error::HostErrorCode;
 use crate::ip::{IpOutput, IpReport, collect_local_ip_report};
 use crate::schema::{HostReport, Scope, StatusOutput};
 
-pub const MAX_CONCURRENCY: usize = 6;
-pub const HOST_TIMEOUT: Duration = Duration::from_millis(5000);
-pub const FLEET_BUDGET: Duration = Duration::from_millis(6000);
+pub const MAX_CONCURRENCY: usize = 32;
+pub const HOST_TIMEOUT: Duration = Duration::from_millis(4000);
+pub const FLEET_BUDGET: Duration = Duration::from_millis(4500);
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
-pub const MAX_STDERR_BYTES: usize = 8_192;
+pub const MAX_STDERR_BYTES: usize = 65_536;
 pub const FIXED_REMOTE_COMMAND: &str = "joons-check local --json";
-pub const IP_REMOTE_COMMAND: &str = "joons-check ip --json";
+// The CLI omits observation timestamps unless asked, to keep the legacy v1 wire.
+pub const IP_REMOTE_COMMAND: &str = "joons-check ip --json --with-observed-at";
 
 /// Runtime limits and OpenSSH executable configuration.
 #[derive(Debug, Clone)]
@@ -75,9 +76,9 @@ fn build_ssh_command_for(opts: &RunnerOptions, ssh_alias: &str, remote_command: 
         .kill_on_drop(true);
 
     if opts.use_openssh_flags {
-        if remote_command == FIXED_REMOTE_COMMAND {
-            cmd.arg("-v");
-        }
+        // Capture a bounded set of SSH milestones for status and IP checks.
+        // No diagnostic text is returned to callers or written to the log.
+        cmd.arg("-v");
         // SSH connection reuse: ControlMaster is not supported by Windows OpenSSH,
         // so enable it only on Unix. Failure falls back to a plain connection.
         #[cfg(not(windows))]
@@ -135,13 +136,14 @@ struct Capture {
 }
 
 impl Capture {
-    async fn read(
+    async fn read<T>(
         &mut self,
         stdout: impl tokio::io::AsyncRead + Unpin,
         mut stderr: impl tokio::io::AsyncRead + Unpin,
         response_limit: usize,
         diagnostic_limit: usize,
-    ) -> Result<(), CaptureError> {
+        wait: impl Future<Output = std::io::Result<T>>,
+    ) -> Result<T, CaptureError> {
         // Fail immediately on byte N+1. Waiting for stderr EOF first can
         // deadlock when the child is blocked writing more stdout.
         let response = async {
@@ -158,10 +160,36 @@ impl Capture {
                 .await?;
             // Keep just the bounded prefix while allowing the writer to exit.
             tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
-            Ok(())
+            Ok::<_, CaptureError>(())
         };
-        tokio::try_join!(response, diagnostics)?;
-        Ok(())
+        let complete = async {
+            let (_, status) =
+                tokio::try_join!(response, async { wait.await.map_err(CaptureError::Io) })?;
+            Ok::<_, CaptureError>(status)
+        };
+
+        // A verbose OpenSSH ControlPersist master can retain stderr long
+        // after its client exits. Only the client's exit and stdout EOF
+        // are required. Drain stderr while it runs to avoid backpressure.
+        tokio::pin!(diagnostics, complete);
+        tokio::select! {
+            biased;
+            result = &mut diagnostics => {
+                result?;
+                complete.await
+            }
+            result = &mut complete => {
+                let status = result?;
+                // Collect diagnostics queued between the last poll and exit.
+                // Never wait for more bytes from a detached process.
+                tokio::select! {
+                    biased;
+                    result = diagnostics => result?,
+                    () = std::future::ready(()) => {}
+                }
+                Ok(status)
+            }
+        }
     }
 
     async fn wait(
@@ -173,11 +201,13 @@ impl Capture {
     ) -> Result<std::process::ExitStatus, CaptureError> {
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
-        let work = async {
-            self.read(stdout, stderr, response_limit, diagnostic_limit)
-                .await?;
-            child.wait().await.map_err(CaptureError::Io)
-        };
+        let work = self.read(
+            stdout,
+            stderr,
+            response_limit,
+            diagnostic_limit,
+            child.wait(),
+        );
         let result = tokio::time::timeout(deadline, work)
             .await
             .unwrap_or(Err(CaptureError::Deadline));
@@ -325,6 +355,30 @@ fn ssh_phase(errors: &[u8], has_output: bool) -> &'static str {
     phase
 }
 
+fn exit_diagnostic(status: Option<i32>, capture: &Capture) -> (HostErrorCode, &'static str) {
+    // Debug lines contain configuration and connection milestones, not
+    // failure reasons. Classify only the non-debug diagnostic text.
+    let diagnostic = String::from_utf8_lossy(&capture.stderr)
+        .lines()
+        .filter(|line| !line.starts_with("debug"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let code = classify_nonzero_exit(status, &diagnostic);
+    let progress = ssh_phase(&capture.stderr, !capture.stdout.is_empty());
+    let phase = match code {
+        HostErrorCode::AccessDenied
+            if status == Some(126) || matches!(progress, "REMOTE_COMMAND" | "RESPONSE_STARTED") =>
+        {
+            "REMOTE_COMMAND"
+        }
+        HostErrorCode::AccessDenied => "SSH_AUTH",
+        HostErrorCode::HostKeyRejected => "HOST_KEY",
+        HostErrorCode::CollectorMissing => "REMOTE_COMMAND",
+        _ => progress,
+    };
+    (code, phase)
+}
+
 /// Queries one remote host over OpenSSH within the given deadline.
 pub async fn collect_remote_host(
     host: &HostConfig,
@@ -348,7 +402,7 @@ pub async fn collect_remote_host(
 
     let mut captured = Capture::default();
     match captured
-        .wait(child, deadline, opts.max_response_bytes, 65_536)
+        .wait(child, deadline, opts.max_response_bytes, MAX_STDERR_BYTES)
         .await
     {
         Err(CaptureError::Deadline) => {
@@ -374,13 +428,7 @@ pub async fn collect_remote_host(
             if status.success() {
                 parse_and_validate_remote_response(&host.id, elapsed_ms, &captured.stdout)
             } else {
-                let stderr_text = String::from_utf8_lossy(&captured.stderr);
-                let safe_lines = stderr_text
-                    .lines()
-                    .filter(|s| !s.starts_with("debug"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let code = classify_nonzero_exit(status.code(), &safe_lines);
+                let (code, phase) = exit_diagnostic(status.code(), &captured);
                 tracing::debug!(
                     host = %host.id,
                     exit_code = ?status.code(),
@@ -389,12 +437,7 @@ pub async fn collect_remote_host(
                 );
                 {
                     let mut r = HostReport::error(&host.id, elapsed_ms, code);
-                    r.failure_phase = Some(match code {
-                        HostErrorCode::AccessDenied => "SSH_AUTH",
-                        HostErrorCode::HostKeyRejected => "HOST_KEY",
-                        HostErrorCode::CollectorMissing => "REMOTE_COMMAND",
-                        _ => ssh_phase(&captured.stderr, !captured.stdout.is_empty()),
-                    });
+                    r.failure_phase = Some(phase);
                     r
                 }
             }
@@ -494,16 +537,11 @@ pub async fn collect_remote_ip(
     deadline: Duration,
 ) -> IpReport {
     let started = Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
+    let fail = |phase: &str, code: &str| IpReport::error(&host.id, elapsed(), code).at(phase, code);
     let mut cmd = build_ssh_command_for(opts, &host.ssh_alias, IP_REMOTE_COMMAND);
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return IpReport::error(
-                &host.id,
-                started.elapsed().as_millis() as u64,
-                format!("ssh spawn failed: {e}"),
-            );
-        }
+    let Ok(child) = cmd.spawn() else {
+        return fail("SSH_SPAWN", "TRANSPORT_FAILED");
     };
     let mut captured = Capture::default();
     match captured
@@ -511,46 +549,60 @@ pub async fn collect_remote_ip(
         .await
     {
         Err(CaptureError::Deadline) => {
-            let mut r = IpReport::error(
-                &host.id,
-                started.elapsed().as_millis() as u64,
+            let mut report = fail(
+                ssh_phase(&captured.stderr, !captured.stdout.is_empty()),
                 "DEADLINE_EXCEEDED",
             );
-            r.state = "timeout".to_string();
-            r
+            report.state = "timeout".into();
+            report
         }
-        Err(CaptureError::Io(e)) => IpReport::error(
-            &host.id,
-            started.elapsed().as_millis() as u64,
-            format!("ssh I/O error: {e}"),
-        ),
-        Err(CaptureError::OutputLimit) => IpReport::error(
-            &host.id,
-            started.elapsed().as_millis() as u64,
-            "OUTPUT_LIMIT",
-        ),
-        Ok(status) => {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            if !status.success() {
-                let code = classify_nonzero_exit(
-                    status.code(),
-                    &String::from_utf8_lossy(&captured.stderr),
-                );
-                return IpReport::error(&host.id, elapsed_ms, code.as_str());
+        Err(CaptureError::Io(_)) => fail("SSH_IO", "TRANSPORT_FAILED"),
+        Err(CaptureError::OutputLimit) => fail("REMOTE_RESPONSE", "OUTPUT_LIMIT"),
+        Ok(status) if !status.success() => {
+            let (code, phase) = exit_diagnostic(status.code(), &captured);
+            fail(phase, code.as_str())
+        }
+        Ok(_) => {
+            let invalid = || fail("REMOTE_RESPONSE", "INVALID_RESPONSE");
+            let Ok(env) = serde_json::from_slice::<IpOutput>(&captured.stdout) else {
+                return invalid();
+            };
+            if env.schema_version != SCHEMA_VERSION
+                || env.scope != Scope::Local
+                || env.results.len() != 1
+            {
+                return invalid();
             }
-            match serde_json::from_slice::<IpOutput>(&captured.stdout) {
-                Ok(env)
-                    if env.schema_version == SCHEMA_VERSION
-                        && env.scope == Scope::Local
-                        && env.results.len() == 1 =>
-                {
-                    let mut report = env.results.into_iter().next().unwrap();
-                    report.id = host.id.clone();
-                    report.elapsed_ms = elapsed_ms;
-                    report
-                }
-                _ => IpReport::error(&host.id, elapsed_ms, "INVALID_RESPONSE"),
+            let mut report = env.results.into_iter().next().unwrap();
+            // Do not accept a peer's diagnosis of our connection or an
+            // unmeasured address represented as a successful result.
+            if report.failure_phase.is_some()
+                || report.error_code.is_some()
+                || report.http_status.is_some()
+                || !report.valid_measurement()
+            {
+                return invalid();
             }
+            report.id = host.id.clone();
+            report.elapsed_ms = elapsed();
+            report.measurement()
+        }
+    }
+}
+
+async fn bounded_local_ip(id: &str, deadline: Duration) -> IpReport {
+    let started = Instant::now();
+    match tokio::time::timeout(deadline, collect_local_ip_report(id)).await {
+        Ok(row) => row,
+        Err(_) => {
+            let mut row = IpReport::error(
+                id,
+                started.elapsed().as_millis() as u64,
+                "DEADLINE_EXCEEDED",
+            )
+            .at("IP_ECHO", "DEADLINE_EXCEEDED");
+            row.state = "timeout".into();
+            row
         }
     }
 }
@@ -558,7 +610,7 @@ pub async fn collect_remote_ip(
 pub async fn collect_host_ip(host: &HostConfig, opts: &RunnerOptions) -> IpOutput {
     let started = Instant::now();
     let report = if host.local {
-        collect_local_ip_report(&host.id).await
+        bounded_local_ip(&host.id, opts.host_timeout).await
     } else {
         collect_remote_ip(host, opts, opts.host_timeout).await
     };
@@ -584,16 +636,22 @@ pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpO
             tokio::spawn(async move {
                 let now = Instant::now();
                 if now >= fleet_deadline {
-                    return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED");
+                    return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED")
+                        .at("QUEUE", "BUDGET_EXHAUSTED");
                 }
                 let remaining = fleet_deadline.saturating_duration_since(now);
                 let permit = match tokio::time::timeout(remaining, sem.acquire_owned()).await {
                     Ok(Ok(p)) => p,
-                    _ => return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED"),
+                    _ => {
+                        return IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED")
+                            .at("QUEUE", "BUDGET_EXHAUSTED");
+                    }
                 };
                 let remaining = fleet_deadline.saturating_duration_since(Instant::now());
-                let report = if host.local {
-                    collect_local_ip_report(&host.id).await
+                let report = if remaining.is_zero() {
+                    IpReport::error(&host.id, 0, "BUDGET_EXHAUSTED").at("QUEUE", "BUDGET_EXHAUSTED")
+                } else if host.local {
+                    bounded_local_ip(&host.id, opts.host_timeout.min(remaining)).await
                 } else {
                     collect_remote_ip(&host, &opts, opts.host_timeout.min(remaining)).await
                 };
@@ -606,11 +664,14 @@ pub async fn collect_fleet_ip(hosts: &[HostConfig], opts: &RunnerOptions) -> IpO
     for (host_id, handle) in handles {
         match handle.await {
             Ok(r) => results.push(r),
-            Err(_) => results.push(IpReport::error(
-                host_id,
-                started.elapsed().as_millis() as u64,
-                "COLLECTION_FAILED",
-            )),
+            Err(_) => results.push(
+                IpReport::error(
+                    host_id,
+                    started.elapsed().as_millis() as u64,
+                    "COLLECTION_FAILED",
+                )
+                .at("COLLECTOR", "COLLECTION_FAILED"),
+            ),
         }
     }
     IpOutput::new(Scope::Fleet, started.elapsed().as_millis() as u64, results)
@@ -626,7 +687,13 @@ mod tests {
         let (_writer, open_stderr) = tokio::io::duplex(1);
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            capture.read(&b"12345"[..], open_stderr, 4, 2),
+            capture.read(
+                &b"12345"[..],
+                open_stderr,
+                4,
+                2,
+                std::future::pending::<std::io::Result<()>>(),
+            ),
         )
         .await
         .expect("stderr is deliberately open");
@@ -635,9 +702,82 @@ mod tests {
 
         let mut capture = Capture::default();
         let noisy = vec![b'x'; 1024 * 1024];
-        capture.read(&b"1234"[..], &noisy[..], 4, 2).await.unwrap();
+        capture
+            .read(&b"1234"[..], &noisy[..], 4, 2, std::future::ready(Ok(())))
+            .await
+            .unwrap();
         assert_eq!(capture.stdout, b"1234");
         assert_eq!(capture.stderr, b"xx");
+    }
+
+    #[tokio::test]
+    async fn capture_keeps_diagnostics_queued_on_exit() {
+        use tokio::io::AsyncWriteExt;
+        let mut capture = Capture::default();
+        let (mut writer, stderr) = tokio::io::duplex(64);
+        let exit = async {
+            writer.write_all(b"denied").await?;
+            Ok(7)
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            capture.read(&b"ok"[..], stderr, 2, 4, exit),
+        )
+        .await
+        .expect("diagnostic stream is deliberately open")
+        .unwrap();
+        assert_eq!(result, 7);
+        assert_eq!(capture.stdout, b"ok");
+        assert_eq!(capture.stderr, b"deni");
+    }
+
+    #[test]
+    fn remote_ip_command_requests_observation_timestamps() {
+        let opts = RunnerOptions {
+            use_openssh_flags: false,
+            ..Default::default()
+        };
+        let args: Vec<String> = build_ssh_command_for(&opts, "tokyo", IP_REMOTE_COMMAND)
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["tokyo", "joons-check ip --json --with-observed-at"]);
+    }
+
+    #[test]
+    fn default_host_probe_bounds_avoid_offline_stalls() {
+        let opts = RunnerOptions {
+            use_openssh_flags: true,
+            host_timeout: HOST_TIMEOUT,
+            fleet_budget: FLEET_BUDGET,
+            max_concurrency: MAX_CONCURRENCY,
+            ..Default::default()
+        };
+        assert!(
+            opts.host_timeout <= Duration::from_secs(4),
+            "per-host deadline must bound unresponsive hosts"
+        );
+        assert!(
+            opts.fleet_budget <= Duration::from_secs(5),
+            "fleet deadline must bound total wait"
+        );
+        assert!(
+            opts.max_concurrency >= 8,
+            "six online hosts plus two offline hosts must start together"
+        );
+        let args: Vec<String> = build_ssh_command_for(&opts, "tokyo", FIXED_REMOTE_COMMAND)
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let connect = args
+            .iter()
+            .find_map(|a| a.strip_prefix("ConnectTimeout="))
+            .expect("ConnectTimeout flag present")
+            .parse::<u64>()
+            .expect("integer ConnectTimeout");
+        assert!(Duration::from_secs(connect) <= HOST_TIMEOUT);
     }
 
     #[test]
